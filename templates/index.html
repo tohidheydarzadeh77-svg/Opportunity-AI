@@ -1,0 +1,87 @@
+<!DOCTYPE html><html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opportunity AI</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101827;color:#fff;font-family:Tahoma,Arial,sans-serif;padding:18px}
+.container{max-width:650px;margin:auto}
+h1{text-align:center;color:#55d6be}
+.subtitle{text-align:center;color:#aab7ca;margin-bottom:25px}
+.box{background:#1d293b;padding:18px;border-radius:15px;margin-bottom:15px}
+label{display:block;margin-bottom:10px}
+select,textarea,button{width:100%;padding:13px;border-radius:9px;border:0;font-size:15px}
+select,textarea{background:#101827;color:white;border:1px solid #40516a}
+textarea{height:120px;resize:vertical}
+button{background:#20b99b;color:#071b19;font-weight:bold;margin-top:12px}
+button:disabled{opacity:.5}
+#reply{white-space:pre-wrap;line-height:2;color:#d9e6f5}
+.status{text-align:center;color:#9aabc1;font-size:13px;margin-top:12px}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>🤖 Opportunity AI</h1>
+<p class="subtitle">مرکز مدیریت و گفت‌وگو با ایجنت‌های هوشمند</p><div class="box">
+<label>انتخاب ایجنت:</label>
+<select id="agent">
+<option>Master AI</option>
+<option>Business AI</option>
+<option>Trading AI</option>
+<option>News AI</option>
+<option>Twitter AI</option>
+<option>Marketing AI</option>
+<option>Affiliate AI</option>
+<option>Developer AI</option>
+</select>
+</div><div class="box">
+<label>پیام شما:</label>
+<textarea id="message" placeholder="پیام خود را بنویسید..."></textarea>
+<button id="send" onclick="sendMessage()">ارسال پیام</button>
+<p class="status" id="status">آماده دریافت پیام</p>
+</div><div class="box">
+<h3>💬 پاسخ هوش مصنوعی</h3>
+<div id="reply">هنوز پیامی ارسال نشده است.</div>
+</div>
+</div><script>
+async function sendMessage(){
+const agent=document.getElementById("agent").value;
+const message=document.getElementById("message").value.trim();
+const button=document.getElementById("send");
+const status=document.getElementById("status");
+const reply=document.getElementById("reply");
+
+if(!message){
+status.textContent="لطفاً ابتدا پیام خود را بنویسید.";
+return;
+}
+
+button.disabled=true;
+status.textContent="در حال دریافت پاسخ... لطفاً صبر کنید.";
+reply.textContent="";
+
+try{
+const response=await fetch("/chat",{
+method:"POST",
+headers:{"Content-Type":"application/json"},
+body:JSON.stringify({agent,message})
+});
+
+const data=await response.json();
+
+if(!response.ok){
+throw new Error(data.error||"خطا در ارتباط با سرور");
+}
+
+reply.textContent=data.reply;
+status.textContent="پاسخ با موفقیت دریافت شد ✅";
+}catch(error){
+reply.textContent="خطا: "+error.message;
+status.textContent="ارتباط ناموفق بود.";
+}finally{
+button.disabled=false;
+}
+}
+</script></body>
+</html>
