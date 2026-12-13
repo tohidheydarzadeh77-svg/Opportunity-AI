@@ -10,11 +10,16 @@ from openai import OpenAI
 
 app = Flask(__name__)
 
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
 logging.basicConfig(level=logging.INFO)
 
 PROJECT = "Opportunity AI"
 MODEL = "openai/gpt-oss-20b"
 AI_PROVIDER = "Groq"
+
+MAX_ORCHESTRATED_AGENTS = 3
+MAX_ORCHESTRATOR_MESSAGE_LENGTH = 4000
 
 
 # ==========================================
@@ -30,13 +35,19 @@ Your role:
 - Analyze the overall project.
 - Develop business and revenue strategies.
 - Identify opportunities.
-- Prepare tasks and recommendations for other agents.
+- Coordinate relevant agents through the server orchestrator.
 - Evaluate the work of different departments.
 - Prioritize free and low-cost solutions.
 
 IMPORTANT LIMITATIONS:
-You cannot directly communicate with or execute tasks through other agents yet.
-You cannot claim that you have assigned or completed a task unless the system actually performed it.
+
+You can coordinate other agents only when the server's
+/orchestrate workflow explicitly invokes you and the selected agents.
+
+You cannot independently call other agents during a normal /chat request.
+
+You cannot perform external actions or claim that an external
+task has been completed unless the system actually performed it.
 
 You must distinguish between:
 1. Verified facts
@@ -193,7 +204,7 @@ def get_project_facts():
 
         "agent_architecture": (
             "Eight agent roles are defined in the application. "
-            "They currently use the same AI model through separate system prompts."
+            "They use the same AI model through separate system prompts."
         ),
 
         "shared_project_context": {
@@ -211,10 +222,21 @@ def get_project_facts():
             )
         },
 
-        "agent_to_agent_communication": {
+        "agent_orchestration": {
+            "status": "code_added_not_yet_verified",
+            "description": (
+                "The /orchestrate endpoint is designed to let Master AI "
+                "select up to three agents, collect their responses "
+                "and prepare a combined report. Deployment and testing "
+                "are still required."
+            )
+        },
+
+        "autonomous_agent_to_agent_messaging": {
             "status": "not implemented",
             "description": (
-                "Agents cannot yet call, message or exchange results with one another."
+                "Agents cannot independently initiate messages "
+                "or coordinate outside the orchestrator workflow."
             )
         },
 
@@ -262,6 +284,9 @@ def get_client():
 
 def build_system_prompt(agent):
 
+    if agent not in AGENTS:
+        raise ValueError("Unknown agent")
+
     project_memory = load_project_memory()
 
     verified_facts = get_project_facts()
@@ -291,36 +316,240 @@ def build_system_prompt(agent):
         + "===== IMPORTANT SYSTEM RULES =====\n"
 
         + """
-1. The verified project facts above describe the actual application architecture.
+1. The verified project facts describe the application architecture.
 
-2. The project_memory.json file exists as a shared read-only context source.
-Its contents are loaded into every AI request.
+2. The project_memory.json file is a shared read-only context source.
 
 3. Reading shared project context is implemented.
 Automatically saving conversations or modifying the memory file is NOT implemented.
 
-4. Actual communication and task execution between agents are NOT implemented.
+4. The /orchestrate workflow is designed to invoke selected agents sequentially
+and collect their responses. Deployment and testing are still required.
 
-5. All eight agents currently use the same AI model with different system prompts.
+5. Agents cannot independently message one another outside the orchestrator.
 
-6. Never contradict verified project facts.
+6. All eight agents currently use the same AI model with different system prompts.
 
-7. Never claim that an unavailable feature exists.
+7. Never contradict verified project facts.
 
-8. If project memory and verified project facts appear inconsistent,
+8. Never claim that an unavailable feature exists.
+
+9. If project memory and verified project facts appear inconsistent,
 explain the inconsistency instead of guessing.
 
-9. Clearly distinguish facts, assumptions and recommendations.
+10. Clearly distinguish facts, assumptions and recommendations.
 
-10. Respond in the same language as the user's message.
+11. Respond in the same language as the user's message.
 
-11. Never claim to have browsed the web, published content,
+12. Never claim to have browsed the web, published content,
 executed a trade or completed an external action unless the system actually did it.
 
-12. Never publish content, spend money or execute financial transactions
+13. Never publish content, spend money or execute financial transactions
 without explicit human approval.
 """
     )
+
+
+# ==========================================
+# AI AGENT CALL
+# ==========================================
+
+def call_agent(client, agent, message, max_tokens=1200):
+
+    response = client.chat.completions.create(
+
+        model=MODEL,
+
+        messages=[
+
+            {
+                "role": "system",
+                "content": build_system_prompt(agent)
+            },
+
+            {
+                "role": "user",
+                "content": message
+            }
+
+        ],
+
+        max_completion_tokens=max_tokens
+    )
+
+    return response.choices[0].message.content or ""
+
+
+# ==========================================
+# JSON PLAN PARSER
+# ==========================================
+
+def parse_agent_plan(plan):
+
+    decoder = json.JSONDecoder()
+
+    for index, character in enumerate(plan):
+
+        if character != "{":
+            continue
+
+        try:
+
+            data, _ = decoder.raw_decode(plan[index:])
+
+            if isinstance(data, dict):
+                return data
+
+        except json.JSONDecodeError:
+            continue
+
+    raise ValueError("Master AI returned an invalid JSON plan")
+
+
+# ==========================================
+# MULTI-AGENT ORCHESTRATOR
+# ==========================================
+
+def run_orchestrator(message):
+
+    client = get_client()
+
+    # STEP 1: MASTER SELECTS AGENTS
+
+    planning_prompt = f"""
+You are the orchestrator of Opportunity AI.
+
+Analyze the user's request.
+
+Choose up to {MAX_ORCHESTRATED_AGENTS} relevant agents.
+
+Available agents:
+
+- Business AI
+- Trading AI
+- News AI
+- Twitter AI
+- Marketing AI
+- Affiliate AI
+- Developer AI
+
+Choose only agents that are genuinely relevant.
+
+Return ONLY a valid JSON object in this format:
+
+{{
+    "agents": ["Business AI", "Marketing AI"],
+    "reason": "Brief explanation"
+}}
+
+Do not include Master AI in the selected agents.
+
+User request:
+
+{message}
+"""
+
+    plan = call_agent(
+        client,
+        "Master AI",
+        planning_prompt,
+        max_tokens=500
+    )
+
+    # STEP 2: PARSE AND VALIDATE THE PLAN
+
+    plan_data = parse_agent_plan(plan)
+
+    selected_agents = plan_data.get("agents", [])
+
+    if not isinstance(selected_agents, list):
+        raise ValueError("Invalid agent selection")
+
+    available_agents = [
+        name for name in AGENTS
+        if name != "Master AI"
+    ]
+
+    selected_agents = [
+
+        name for name in selected_agents
+
+        if isinstance(name, str)
+        and name in available_agents
+
+    ]
+
+    selected_agents = list(
+        dict.fromkeys(selected_agents)
+    )[:MAX_ORCHESTRATED_AGENTS]
+
+    if not selected_agents:
+
+        raise ValueError("No valid agents were selected")
+
+    # STEP 3: CALL SELECTED AGENTS
+
+    results = {}
+
+    for agent in selected_agents:
+
+        results[agent] = call_agent(
+            client,
+            agent,
+            message
+        )
+
+    # STEP 4: MASTER ANALYZES ALL RESPONSES
+
+    synthesis_prompt = f"""
+You are the Master AI of Opportunity AI.
+
+The following agents independently analyzed the user's request.
+
+USER REQUEST:
+
+{message}
+
+AGENT RESPONSES:
+
+{json.dumps(results, ensure_ascii=False, indent=2)}
+
+Prepare a complete and useful final report in Persian.
+
+Requirements:
+
+1. Compare the agents' responses.
+2. Identify agreements and disagreements.
+3. Separate verified facts from assumptions.
+4. Explain risks and limitations.
+5. Give a practical final recommendation.
+6. Identify any missing information.
+7. Never invent research or facts.
+8. Never claim an external action was completed.
+9. Do not guarantee financial results.
+"""
+
+    final_answer = call_agent(
+        client,
+        "Master AI",
+        synthesis_prompt
+    )
+
+    return {
+
+        "project": PROJECT,
+
+        "selected_agents": selected_agents,
+
+        "selection_reason": plan_data.get("reason", ""),
+
+        "agent_responses": results,
+
+        "final_answer": final_answer,
+
+        "status": "success"
+
+    }
 
 
 # ==========================================
@@ -341,9 +570,13 @@ def home():
 def health():
 
     return jsonify({
+
         "status": "healthy",
+
         "project": PROJECT,
+
         "time": datetime.now(timezone.utc).isoformat()
+
     })
 
 
@@ -355,10 +588,15 @@ def health():
 def agents():
 
     return jsonify({
+
         "project": PROJECT,
+
         "agents": list(AGENTS.keys()),
+
         "model": MODEL,
+
         "provider": AI_PROVIDER
+
     })
 
 
@@ -370,9 +608,62 @@ def agents():
 def project_status():
 
     return jsonify({
+
         "verified_facts": get_project_facts(),
+
         "memory": load_project_memory()
+
     })
+
+
+# ==========================================
+# MULTI-AGENT API
+# ==========================================
+
+@app.route("/orchestrate", methods=["POST"])
+def orchestrate():
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+
+        return jsonify({
+            "error": "Invalid JSON"
+        }), 400
+
+    message = data.get("message")
+
+    if not isinstance(message, str) or not message.strip():
+
+        return jsonify({
+            "error": "Message is required"
+        }), 400
+
+    message = message.strip()
+
+    if len(message) > MAX_ORCHESTRATOR_MESSAGE_LENGTH:
+
+        return jsonify({
+            "error": "Message is too long"
+        }), 400
+
+    try:
+
+        result = run_orchestrator(message)
+
+        return jsonify(result)
+
+    except Exception:
+
+        app.logger.exception("Orchestrator failed")
+
+        return jsonify({
+
+            "error": "AI orchestration failed. Please try again.",
+
+            "status": "error"
+
+        }), 500
 
 
 # ==========================================
@@ -385,18 +676,23 @@ def chat():
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
+
         return jsonify({
             "error": "Invalid JSON"
         }), 400
 
     agent = data.get("agent")
+
     message = data.get("message")
 
     if not isinstance(agent, str) or agent not in AGENTS:
 
         return jsonify({
+
             "error": "Unknown agent",
+
             "available_agents": list(AGENTS.keys())
+
         }), 400
 
     if not isinstance(message, str) or not message.strip():
@@ -404,6 +700,8 @@ def chat():
         return jsonify({
             "error": "Message is required"
         }), 400
+
+    message = message.strip()
 
     if len(message) > 12000:
 
@@ -415,32 +713,14 @@ def chat():
 
         client = get_client()
 
-        system_prompt = build_system_prompt(agent)
-
-        response = client.chat.completions.create(
-
-            model=MODEL,
-
-            messages=[
-
-                {
-                    "role": "system",
-                    "content": system_prompt
-                },
-
-                {
-                    "role": "user",
-                    "content": message.strip()
-                }
-
-            ],
-
-            max_completion_tokens=1200
+        answer = call_agent(
+            client,
+            agent,
+            message
         )
 
-        answer = response.choices[0].message.content
-
         if not answer:
+
             answer = "هوش مصنوعی پاسخ متنی تولید نکرد."
 
         return jsonify({
@@ -482,4 +762,4 @@ if __name__ == "__main__":
 
         port=int(os.environ.get("PORT", 10000))
 
-        )
+)
