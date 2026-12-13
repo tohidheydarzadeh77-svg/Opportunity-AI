@@ -29,7 +29,7 @@ Project: Opportunity AI.
 Current infrastructure: Flask server, Render hosting, Groq API and a mobile web dashboard.
 Available agents: Master AI, Business AI, Trading AI, News AI, Twitter AI, Marketing AI, Affiliate AI and Developer AI.
 
-Respond in the user's language. Be strategic, accurate, practical and transparent."""
+Respond in the user's language. Be strategic, accurate, practical and transparent.""",
     "Business AI": "You are a professional business analyst. Find and evaluate business opportunities.",
     "Trading AI": "You are a financial analyst. Analyze gold, forex and crypto. Explain risks. Never execute trades.",
     "News AI": "You are an international news analyst. Explain important news and their economic effects.",
