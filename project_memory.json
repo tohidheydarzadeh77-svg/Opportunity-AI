@@ -19,7 +19,7 @@
     }
   },
   "not_implemented": [
-    "Shared agent memory integration",
+    "Persistent shared memory updates",
     "Real agent-to-agent communication",
     "Web search integration",
     "Automatic social media publishing",
