@@ -1,4 +1,5 @@
 import os
+import json
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request, render_template
@@ -38,7 +39,18 @@ Respond in the user's language. Be strategic, accurate, practical and transparen
     "Developer AI": "You are a senior software developer. Build, debug and improve Opportunity AI."
 }
 
-
+def load_project_memory():
+    try:
+        path = os.path.join(
+            os.path.dirname(__file__),
+            "project_memory.json"
+        )
+        with open(path, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except Exception:
+        return {
+            "error": "Project memory unavailable"
+}
 def get_client():
     api_key = os.environ.get("GROQ_API_KEY")
 
@@ -111,6 +123,8 @@ def chat():
                     "role": "system",
                     "content": (
                         AGENTS[agent]
+                 + "\n\nVerified project memory:\n"
++ json.dumps(load_project_memory(), ensure_ascii=False)  
                         + " Respond in the same language as the user."
                         + " Be accurate, clear and practical."
                         + " Never invent facts or claim actions you did not perform."
