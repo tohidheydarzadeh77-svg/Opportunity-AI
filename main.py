@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, render_template
 from openai import OpenAI
 
 app = Flask(__name__)
@@ -37,6 +37,7 @@ def get_client():
 
 @app.route("/", methods=["GET"])
 def home():
+    return render_template("index.html")
     return jsonify({
         "project": PROJECT,
         "status": "ONLINE",
