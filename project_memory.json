@@ -1,0 +1,46 @@
+{
+  "project": "Opportunity AI",
+  "last_updated": "2026-12-13",
+  "verified_status": {
+    "flask_server": "online",
+    "hosting": "Render",
+    "ai_provider": "Groq",
+    "ai_model": "openai/gpt-oss-20b",
+    "mobile_dashboard": "created",
+    "agents": {
+      "Master AI": "defined",
+      "Business AI": "defined",
+      "Trading AI": "defined",
+      "News AI": "defined",
+      "Twitter AI": "defined",
+      "Marketing AI": "defined",
+      "Affiliate AI": "defined",
+      "Developer AI": "defined"
+    }
+  },
+  "not_implemented": [
+    "Shared agent memory integration",
+    "Real agent-to-agent communication",
+    "Web search integration",
+    "Automatic social media publishing",
+    "Automated affiliate tracking",
+    "Autonomous task execution",
+    "Trading execution",
+    "Revenue management system"
+  ],
+  "project_rules": [
+    "Never invent project capabilities or completed tasks.",
+    "Clearly distinguish verified facts from assumptions.",
+    "Use free services whenever possible.",
+    "Never publish content without human approval.",
+    "Never spend money without human approval.",
+    "Never execute financial transactions."
+  ],
+  "business_goals": [
+    "Affiliate marketing",
+    "Financial market analysis",
+    "AI services",
+    "Social media growth",
+    "Digital products"
+  ]
+}
