@@ -1,87 +1,942 @@
-<!DOCTYPE html><html lang="fa" dir="rtl">
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Opportunity AI</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<meta name="theme-color" content="#101827">
+
+<title>Opportunity AI | هوش مصنوعی چندعاملی</title>
+
 <style>
-*{box-sizing:border-box}
-body{margin:0;background:#101827;color:#fff;font-family:Tahoma,Arial,sans-serif;padding:18px}
-.container{max-width:650px;margin:auto}
-h1{text-align:center;color:#55d6be}
-.subtitle{text-align:center;color:#aab7ca;margin-bottom:25px}
-.box{background:#1d293b;padding:18px;border-radius:15px;margin-bottom:15px}
-label{display:block;margin-bottom:10px}
-select,textarea,button{width:100%;padding:13px;border-radius:9px;border:0;font-size:15px}
-select,textarea{background:#101827;color:white;border:1px solid #40516a}
-textarea{height:120px;resize:vertical}
-button{background:#20b99b;color:#071b19;font-weight:bold;margin-top:12px}
-button:disabled{opacity:.5}
-#reply{white-space:pre-wrap;line-height:2;color:#d9e6f5}
-.status{text-align:center;color:#9aabc1;font-size:13px;margin-top:12px}
+* {
+    box-sizing: border-box;
+}
+
+:root {
+    --bg: #101827;
+    --panel: #182438;
+    --panel2: #202f46;
+    --border: #30425c;
+    --text: #f4f7fb;
+    --muted: #9aabc2;
+    --green: #20c997;
+    --blue: #438cff;
+    --purple: #a78bfa;
+    --red: #ff6b6b;
+}
+
+body {
+    margin: 0;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: Tahoma, Arial, sans-serif;
+    line-height: 1.8;
+}
+
+.container {
+    max-width: 760px;
+    margin: auto;
+}
+
+.header {
+    text-align: center;
+    padding: 22px 10px;
+    margin-bottom: 18px;
+    background: linear-gradient(135deg,#1d3557,#182438);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+}
+
+.logo {
+    font-size: 30px;
+    font-weight: bold;
+    color: #62d6ff;
+}
+
+.subtitle {
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.status-box {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: var(--panel);
+    padding: 12px 15px;
+    border-radius: 12px;
+    margin-bottom: 16px;
+    border: 1px solid var(--border);
+    font-size: 13px;
+}
+
+.status-dot {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    margin-left: 6px;
+    background: #888;
+}
+
+.online {
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+}
+
+.offline {
+    background: var(--red);
+}
+
+.card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 17px;
+    margin-bottom: 17px;
+}
+
+.card h2 {
+    margin: 0 0 14px;
+    font-size: 17px;
+}
+
+.description {
+    color: var(--muted);
+    font-size: 12px;
+    margin-bottom: 13px;
+}
+
+label {
+    display: block;
+    margin: 12px 0 7px;
+    font-size: 13px;
+    color: #c8d6e8;
+}
+
+select,
+textarea {
+    width: 100%;
+    padding: 13px;
+    background: #101b2c;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    color: white;
+    font-family: inherit;
+    font-size: 14px;
+    outline: none;
+}
+
+select:focus,
+textarea:focus {
+    border-color: var(--blue);
+}
+
+textarea {
+    min-height: 115px;
+    resize: vertical;
+}
+
+button {
+    width: 100%;
+    border: none;
+    padding: 13px;
+    margin-top: 12px;
+    border-radius: 10px;
+    color: white;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: bold;
+    cursor: pointer;
+    transition: .2s;
+}
+
+button:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+
+.primary {
+    background: linear-gradient(135deg,#2878ed,#4b9cff);
+}
+
+.team-button {
+    background: linear-gradient(135deg,#7549d8,#a278ff);
+}
+
+.secondary {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+}
+
+button:active {
+    transform: scale(.98);
+}
+
+.result {
+    display: none;
+    margin-top: 17px;
+    padding: 15px;
+    border-radius: 12px;
+    background: #101b2c;
+    border: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+
+.result h3 {
+    margin-top: 0;
+    font-size: 15px;
+    color: #62d6ff;
+}
+
+.result-text {
+    white-space: pre-wrap;
+    font-size: 13px;
+    line-height: 2;
+}
+
+.agent-card {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px;
+    margin: 12px 0;
+}
+
+.agent-name {
+    font-weight: bold;
+    color: #c4b5fd;
+    margin-bottom: 8px;
+}
+
+.final-answer {
+    border: 1px solid #347e70;
+    background: #102b2a;
+    padding: 15px;
+    border-radius: 12px;
+    margin-top: 17px;
+}
+
+.final-answer h3 {
+    color: #5ee4b5;
+}
+
+.loading {
+    color: #62d6ff;
+    text-align: center;
+    padding: 15px;
+    font-size: 13px;
+}
+
+.error {
+    color: #ff9999;
+    background: #351c28;
+    border: 1px solid #8c3549;
+    padding: 12px;
+    border-radius: 10px;
+    margin-top: 12px;
+    font-size: 13px;
+}
+
+.hidden {
+    display: none !important;
+}
+
+.footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 11px;
+    padding: 20px 5px;
+}
+
+.small {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.divider {
+    height: 1px;
+    background: var(--border);
+    margin: 18px 0;
+}
 </style>
 </head>
-<body>
-<div class="container">
-<h1>🤖 Opportunity AI</h1>
-<p class="subtitle">مرکز مدیریت و گفت‌وگو با ایجنت‌های هوشمند</p><div class="box">
-<label>انتخاب ایجنت:</label>
-<select id="agent">
-<option>Master AI</option>
-<option>Business AI</option>
-<option>Trading AI</option>
-<option>News AI</option>
-<option>Twitter AI</option>
-<option>Marketing AI</option>
-<option>Affiliate AI</option>
-<option>Developer AI</option>
-</select>
-</div><div class="box">
-<label>پیام شما:</label>
-<textarea id="message" placeholder="پیام خود را بنویسید..."></textarea>
-<button id="send" onclick="sendMessage()">ارسال پیام</button>
-<p class="status" id="status">آماده دریافت پیام</p>
-</div><div class="box">
-<h3>💬 پاسخ هوش مصنوعی</h3>
-<div id="reply">هنوز پیامی ارسال نشده است.</div>
-</div>
-</div><script>
-async function sendMessage(){
-const agent=document.getElementById("agent").value;
-const message=document.getElementById("message").value.trim();
-const button=document.getElementById("send");
-const status=document.getElementById("status");
-const reply=document.getElementById("reply");
 
-if(!message){
-status.textContent="لطفاً ابتدا پیام خود را بنویسید.";
-return;
+<body>
+
+<div class="container">
+
+    <header class="header">
+        <div class="logo">⚡ Opportunity AI</div>
+        <div class="subtitle">
+            سیستم هوش مصنوعی چندعاملی و مدیریت ایجنت‌ها
+        </div>
+    </header>
+
+    <div class="status-box">
+        <span>
+            <span id="statusDot" class="status-dot"></span>
+            وضعیت سرور
+        </span>
+
+        <span id="serverStatus">در حال بررسی...</span>
+    </div>
+
+
+    <!-- SINGLE AGENT -->
+
+    <section class="card">
+
+        <h2>🤖 گفت‌وگو با یک ایجنت</h2>
+
+        <div class="description">
+            یک ایجنت انتخاب کن و مستقیماً با آن گفت‌وگو کن.
+        </div>
+
+        <label for="agent">انتخاب ایجنت</label>
+
+        <select id="agent">
+
+            <option value="Master AI">Master AI | مدیر کل</option>
+
+            <option value="Business AI">Business AI | کسب‌وکار</option>
+
+            <option value="Trading AI">Trading AI | تحلیل بازار</option>
+
+            <option value="News AI">News AI | اخبار</option>
+
+            <option value="Twitter AI">Twitter AI | شبکه اجتماعی</option>
+
+            <option value="Marketing AI">Marketing AI | بازاریابی</option>
+
+            <option value="Affiliate AI">Affiliate AI | همکاری در فروش</option>
+
+            <option value="Developer AI">Developer AI | توسعه فنی</option>
+
+        </select>
+
+        <label for="message">پیام شما</label>
+
+        <textarea
+            id="message"
+            maxlength="4000"
+            placeholder="درخواست خود را بنویس..."
+        ></textarea>
+
+        <button
+            id="sendButton"
+            class="primary"
+            onclick="sendMessage()"
+        >
+            ارسال درخواست
+        </button>
+
+        <div id="singleLoading" class="loading hidden">
+            در حال دریافت پاسخ از هوش مصنوعی...
+        </div>
+
+        <div id="singleError" class="error hidden"></div>
+
+        <div id="singleResult" class="result">
+
+            <h3>💬 پاسخ ایجنت</h3>
+
+            <div id="singleReply" class="result-text"></div>
+
+        </div>
+
+    </section>
+
+
+    <!-- TEAM ORCHESTRATION -->
+
+    <section class="card">
+
+        <h2>🤝 همکاری تیمی ایجنت‌ها</h2>
+
+        <div class="description">
+            درخواست خود را به Master AI بسپار.
+            او می‌تواند تا سه ایجنت مرتبط را انتخاب کند،
+            پاسخ آن‌ها را دریافت کند و گزارش نهایی ارائه دهد.
+        </div>
+
+        <label for="teamMessage">درخواست برای تیم هوش مصنوعی</label>
+
+        <textarea
+            id="teamMessage"
+            maxlength="4000"
+            placeholder="مثلاً برای Opportunity AI یک برنامه جذب مشتری طراحی کن و از دید کسب‌وکار، بازاریابی و توسعه فنی بررسی کن..."
+        ></textarea>
+
+        <button
+            id="teamButton"
+            class="team-button"
+            onclick="sendTeamMessage()"
+        >
+            🤝 ارسال درخواست به تیم هوش مصنوعی
+        </button>
+
+        <div id="teamLoading" class="loading hidden">
+            <strong>Master AI در حال بررسی درخواست است...</strong>
+            <br>
+            ایجنت‌های مرتبط انتخاب می‌شوند و پاسخ‌ها جمع‌آوری خواهند شد.
+            <br>
+            لطفاً صفحه را نبند.
+        </div>
+
+        <div id="teamError" class="error hidden"></div>
+
+        <div id="teamResults" class="result">
+
+            <h3>📊 گزارش همکاری تیمی</h3>
+
+            <div id="selectionReason" class="result-text"></div>
+
+            <div class="divider"></div>
+
+            <h3>👥 ایجنت‌های انتخاب‌شده</h3>
+
+            <div id="selectedAgents" class="result-text"></div>
+
+            <div class="divider"></div>
+
+            <h3>🧠 پاسخ ایجنت‌ها</h3>
+
+            <div id="agentResponses"></div>
+
+            <div class="final-answer">
+
+                <h3>🏆 جمع‌بندی نهایی Master AI</h3>
+
+                <div id="finalAnswer" class="result-text"></div>
+
+                <button
+                    class="secondary"
+                    onclick="copyFinalAnswer()"
+                >
+                    📋 کپی گزارش نهایی
+                </button>
+
+            </div>
+
+        </div>
+
+    </section>
+
+
+    <footer class="footer">
+        Opportunity AI © 2026
+        <br>
+        AI Agent Orchestration System
+    </footer>
+
+</div>
+
+
+<script>
+
+const API_BASE = window.location.origin;
+
+const MAX_MESSAGE_LENGTH = 4000;
+
+let busy = false;
+
+
+// ===============================
+// HELPERS
+// ===============================
+
+function getElement(id) {
+    return document.getElementById(id);
 }
 
-button.disabled=true;
-status.textContent="در حال دریافت پاسخ... لطفاً صبر کنید.";
-reply.textContent="";
 
-try{
-const response=await fetch("/chat",{
-method:"POST",
-headers:{"Content-Type":"application/json"},
-body:JSON.stringify({agent,message})
+function show(id) {
+    getElement(id).classList.remove("hidden");
+}
+
+
+function hide(id) {
+    getElement(id).classList.add("hidden");
+}
+
+
+function setText(id, value) {
+    getElement(id).textContent =
+        value === null || value === undefined
+            ? ""
+            : String(value);
+}
+
+
+function extractText(data) {
+
+    if (typeof data === "string") {
+        return data;
+    }
+
+    if (!data || typeof data !== "object") {
+        return String(data ?? "");
+    }
+
+    return (
+        data.reply ??
+        data.response ??
+        data.answer ??
+        data.final_answer ??
+        data.message ??
+        data.content ??
+        JSON.stringify(data, null, 2)
+    );
+}
+
+
+function setBusy(value) {
+
+    busy = value;
+
+    getElement("sendButton").disabled = value;
+
+    getElement("teamButton").disabled = value;
+
+}
+
+
+function validateMessage(value) {
+
+    const message = value.trim();
+
+    if (!message) {
+        throw new Error("لطفاً ابتدا درخواست خود را بنویس.");
+    }
+
+    if (message.length > MAX_MESSAGE_LENGTH) {
+        throw new Error("متن درخواست بیش از حد طولانی است.");
+    }
+
+    return message;
+}
+
+
+async function postJSON(path, payload) {
+
+    const response = await fetch(API_BASE + path, {
+
+        method: "POST",
+
+        headers: {
+            "Content-Type": "application/json"
+        },
+
+        body: JSON.stringify(payload)
+
+    });
+
+    const raw = await response.text();
+
+    let data;
+
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        data = { raw_response: raw };
+    }
+
+    if (!response.ok) {
+
+        const errorMessage =
+            data.error ||
+            data.message ||
+            data.raw_response ||
+            "خطای نامشخص از سمت سرور";
+
+        throw new Error(
+            "خطای سرور (" + response.status + "): " + errorMessage
+        );
+
+    }
+
+    return data;
+}
+
+
+// ===============================
+// SERVER STATUS
+// ===============================
+
+async function checkServer() {
+
+    const status = getElement("serverStatus");
+    const dot = getElement("statusDot");
+
+    status.textContent = "در حال اتصال...";
+
+    dot.className = "status-dot";
+
+    try {
+
+        const response = await fetch(
+            API_BASE + "/health",
+            { method: "GET" }
+        );
+
+        if (!response.ok) {
+            throw new Error("Server unavailable");
+        }
+
+        const data = await response.json();
+
+        status.textContent = "متصل | " + (data.status || "ONLINE");
+
+        dot.className = "status-dot online";
+
+    } catch (error) {
+
+        status.textContent = "عدم اتصال به سرور";
+
+        dot.className = "status-dot offline";
+
+    }
+
+}
+
+
+// ===============================
+// SINGLE AGENT CHAT
+// ===============================
+
+async function sendMessage() {
+
+    if (busy) return;
+
+    const messageInput = getElement("message");
+
+    let message;
+
+    try {
+
+        message = validateMessage(messageInput.value);
+
+    } catch (error) {
+
+        setText("singleError", error.message);
+
+        show("singleError");
+
+        return;
+
+    }
+
+    const agent = getElement("agent").value;
+
+    hide("singleError");
+
+    hide("singleResult");
+
+    show("singleLoading");
+
+    setBusy(true);
+
+    try {
+
+        const data = await postJSON("/chat", {
+
+            agent: agent,
+
+            message: message
+
+        });
+
+        const reply = extractText(data);
+
+        setText("singleReply", reply);
+
+        show("singleResult");
+
+    } catch (error) {
+
+        setText("singleError", error.message);
+
+        show("singleError");
+
+    } finally {
+
+        hide("singleLoading");
+
+        setBusy(false);
+
+    }
+
+}
+
+
+// ===============================
+// TEAM ORCHESTRATION
+// ===============================
+
+function renderSelectedAgents(agents) {
+
+    const box = getElement("selectedAgents");
+
+    box.replaceChildren();
+
+    if (!Array.isArray(agents) || agents.length === 0) {
+
+        box.textContent = "اطلاعات ایجنت‌های انتخاب‌شده دریافت نشد.";
+
+        return;
+
+    }
+
+    agents.forEach(agent => {
+
+        const item = document.createElement("div");
+
+        item.textContent =
+            typeof agent === "string"
+                ? "• " + agent
+                : "• " + extractText(agent);
+
+        box.appendChild(item);
+
+    });
+
+}
+
+
+function renderAgentResponses(responses) {
+
+    const box = getElement("agentResponses");
+
+    box.replaceChildren();
+
+    if (!responses || (
+        Array.isArray(responses) && responses.length === 0
+    )) {
+
+        box.textContent = "پاسخ جداگانه‌ای دریافت نشد.";
+
+        return;
+
+    }
+
+    let entries = [];
+
+    if (Array.isArray(responses)) {
+
+        entries = responses;
+
+    } else if (typeof responses === "object") {
+
+        entries = Object.entries(responses).map(([name, value]) => {
+
+            if (typeof value === "object" && value !== null) {
+
+                return {
+                    agent: name,
+                    ...value
+                };
+
+            }
+
+            return {
+                agent: name,
+                response: value
+            };
+
+        });
+
+    } else {
+
+        box.textContent = String(responses);
+
+        return;
+
+    }
+
+    entries.forEach((item, index) => {
+
+        const card = document.createElement("div");
+
+        card.className = "agent-card";
+
+        const title = document.createElement("div");
+
+        title.className = "agent-name";
+
+        title.textContent =
+            item.agent ||
+            item.name ||
+            ("ایجنت " + (index + 1));
+
+        const content = document.createElement("div");
+
+        content.className = "result-text";
+
+        content.textContent = extractText(item);
+
+        card.appendChild(title);
+
+        card.appendChild(content);
+
+        box.appendChild(card);
+
+    });
+
+}
+
+
+async function sendTeamMessage() {
+
+    if (busy) return;
+
+    let message;
+
+    try {
+
+        message = validateMessage(
+            getElement("teamMessage").value
+        );
+
+    } catch (error) {
+
+        setText("teamError", error.message);
+
+        show("teamError");
+
+        return;
+
+    }
+
+    hide("teamError");
+
+    hide("teamResults");
+
+    show("teamLoading");
+
+    setBusy(true);
+
+    try {
+
+        const data = await postJSON("/orchestrate", {
+
+            message: message
+
+        });
+
+        if (data.status && data.status !== "success") {
+
+            throw new Error(
+                data.error ||
+                data.message ||
+                "فرایند همکاری تیمی با موفقیت کامل نشد."
+            );
+
+        }
+
+        setText(
+            "selectionReason",
+            data.selection_reason ||
+            "دلیل انتخاب ایجنت‌ها توسط Master AI اعلام نشده است."
+        );
+
+        renderSelectedAgents(data.selected_agents);
+
+        renderAgentResponses(data.agent_responses);
+
+        const finalAnswer =
+            data.final_answer ||
+            data.answer ||
+            data.reply ||
+            "گزارش نهایی دریافت نشد.";
+
+        setText("finalAnswer", finalAnswer);
+
+        show("teamResults");
+
+    } catch (error) {
+
+        setText("teamError", error.message);
+
+        show("teamError");
+
+    } finally {
+
+        hide("teamLoading");
+
+        setBusy(false);
+
+    }
+
+}
+
+
+// ===============================
+// COPY FINAL REPORT
+// ===============================
+
+async function copyFinalAnswer() {
+
+    const text = getElement("finalAnswer").textContent;
+
+    if (!text.trim()) return;
+
+    try {
+
+        await navigator.clipboard.writeText(text);
+
+        alert("گزارش نهایی کپی شد.");
+
+    } catch {
+
+        const area = document.createElement("textarea");
+
+        area.value = text;
+
+        document.body.appendChild(area);
+
+        area.select();
+
+        document.execCommand("copy");
+
+        area.remove();
+
+        alert("گزارش نهایی کپی شد.");
+
+    }
+
+}
+
+
+// ===============================
+// ENTER KEY
+// ===============================
+
+getElement("message").addEventListener("keydown", function(event) {
+
+    if (
+        event.key === "Enter" &&
+        !event.shiftKey
+    ) {
+
+        event.preventDefault();
+
+        sendMessage();
+
+    }
+
 });
 
-const data=await response.json();
 
-if(!response.ok){
-throw new Error(data.error||"خطا در ارتباط با سرور");
-}
+// ===============================
+// STARTUP
+// ===============================
 
-reply.textContent=data.reply;
-status.textContent="پاسخ با موفقیت دریافت شد ✅";
-}catch(error){
-reply.textContent="خطا: "+error.message;
-status.textContent="ارتباط ناموفق بود.";
-}finally{
-button.disabled=false;
-}
-}
-</script></body>
-</html>
+checkServer();
+
+</script>
+
+</body>
+  </html>
