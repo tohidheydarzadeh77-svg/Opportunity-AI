@@ -279,7 +279,7 @@ def supabase_request(
         "Accept": "application/json"
     }
 
-    if method == "POST":
+    if method in ("POST", "PATCH"):
         headers["Prefer"] = (
             prefer or "return=minimal"
         )
@@ -504,6 +504,75 @@ def memory_context(platform=None, chat_id=None):
 
 
 # ==========================================
+# X PENDING POSTS / SUPABASE
+# ==========================================
+
+def x_save_pending_post(platform, chat_id, post_text):
+
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is not configured")
+
+    # فقط یک پیش‌نویس فعال برای هر گفت‌وگو
+    existing = x_get_pending_post(platform, chat_id)
+
+    if existing:
+        raise RuntimeError(
+            "یک پیش‌نویس منتشرنشده وجود دارد. "
+            "ابتدا آن را تأیید یا لغو کن."
+        )
+
+    supabase_request(
+        "POST",
+        "x_pending_posts",
+        payload={
+            "platform": str(platform),
+            "chat_id": str(chat_id),
+            "post_text": str(post_text),
+            "status": "pending"
+        }
+    )
+
+
+def x_get_pending_post(platform, chat_id):
+
+    if not SUPABASE_CONFIGURED:
+        return None
+
+    rows = supabase_request(
+        "GET",
+        "x_pending_posts",
+        params={
+            "select": "id,post_text,created_at",
+            "platform": "eq." + str(platform),
+            "chat_id": "eq." + str(chat_id),
+            "status": "eq.pending",
+            "order": "created_at.desc",
+            "limit": "1"
+        }
+    ) or []
+
+    return rows[0] if rows else None
+
+
+def x_update_pending_post(post_id, status):
+
+    if status not in ("published", "cancelled"):
+        raise ValueError("Invalid pending post status")
+
+    supabase_request(
+        "PATCH",
+        "x_pending_posts",
+        params={
+            "id": "eq." + str(post_id)
+        },
+        payload={
+            "status": status
+        },
+        prefer="return=minimal"
+    )
+
+
+# ==========================================
 # X OAUTH / SUPABASE HELPERS
 # ==========================================
 
@@ -544,11 +613,6 @@ def x_http_request(url, method="GET", payload=None, headers=None):
             return json.loads(raw) if raw else {}
 
     except HTTPError as error:
-
-        body = error.read().decode(
-            "utf-8",
-            errors="replace"
-        )
 
         app.logger.error(
             "X API HTTP error: %s",
@@ -759,6 +823,9 @@ def x_refresh_access_token(tokens):
         }
     )
 
+    if not result.get("refresh_token"):
+        result["refresh_token"] = refresh_token
+
     user_data = x_get_user(
         result["access_token"]
     )
@@ -837,7 +904,343 @@ def x_connection_status():
             "configured": True,
             "connected": False,
             "error": type(error).__name__
-        }
+}
+        # ==========================================
+# X POST PUBLISHING
+# ==========================================
+
+def x_publish_post(post_text):
+
+    if not X_CONFIGURED:
+        raise RuntimeError("X is not configured")
+
+    token = x_get_valid_access_token()
+
+    payload = json.dumps(
+        {"text": post_text},
+        ensure_ascii=False
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        X_API_BASE + "/tweets",
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+
+        with urllib.request.urlopen(req, timeout=30) as response:
+
+            raw = response.read().decode("utf-8")
+
+            result = json.loads(raw) if raw else {}
+
+            return result.get("data") or {}
+
+    except HTTPError as error:
+
+        app.logger.error(
+            "X publishing failed with HTTP %s",
+            error.code
+        )
+
+        raise RuntimeError(
+            "انتشار در X ناموفق بود. کد خطا: "
+            + str(error.code)
+        ) from None
+
+
+def x_generate_post(topic, platform, chat_id):
+
+    instruction = f"""
+موضوع یا درخواست کاربر:
+{topic}
+
+یک پست حرفه‌ای برای شبکه اجتماعی X تولید کن.
+
+قوانین:
+- متن طبیعی، جذاب و قابل انتشار باشد.
+- زبان پست متناسب با زبان درخواست کاربر باشد.
+- متن کوتاه و ترجیحاً کمتر از 280 کاراکتر باشد.
+- از هشتگ‌های زیاد استفاده نکن.
+- فقط متن نهایی پست را برگردان.
+- مقدمه، توضیح، عنوان و علامت نقل‌قول اضافه نکن.
+- اطلاعات، آمار و خبر تأییدنشده اختراع نکن.
+- اگر موضوع نیازمند اطلاعات روز است و اطلاعات کافی نداری، ادعای خبری مطرح نکن.
+"""
+
+    answer = call_agent(
+        get_client(),
+        "Twitter AI",
+        instruction,
+        300,
+        platform,
+        chat_id
+    )
+
+    answer = (answer or "").strip()
+
+    answer = re.sub(
+        r"^```(?:text)?\s*|\s*```$",
+        "",
+        answer,
+        flags=re.I
+    ).strip()
+
+    answer = answer.strip('"').strip("'").strip()
+
+    if not answer:
+        raise RuntimeError("متن پست تولید نشد")
+
+    if len(answer) > 280:
+        raise RuntimeError(
+            "متن تولیدشده بیشتر از 280 کاراکتر است. "
+            "دوباره با موضوع کوتاه‌تر تلاش کن."
+        )
+
+    return answer
+
+
+# ==========================================
+# X POST COMMAND HANDLERS
+# ==========================================
+
+def handle_xpost(chat_id, topic, platform, send, typing):
+
+    if not X_CONFIGURED:
+
+        send(
+            chat_id,
+            "⚠️ تنظیمات X یا Supabase کامل نیست."
+        )
+
+        return
+
+    status = x_connection_status()
+
+    if not status.get("connected"):
+
+        send(
+            chat_id,
+            "🔴 حساب X متصل نیست.\n"
+            "ابتدا دستور /xconnect را اجرا کن."
+        )
+
+        return
+
+    if not topic:
+
+        send(
+            chat_id,
+            "موضوع پست را بعد از دستور بنویس.\n\n"
+            "مثال:\n"
+            "/xpost هوش مصنوعی و آینده کسب‌وکار"
+        )
+
+        return
+
+    try:
+
+        existing = x_get_pending_post(
+            platform,
+            chat_id
+        )
+
+        if existing:
+
+            send(
+                chat_id,
+                "⚠️ یک پیش‌نویس تأییدنشده داری.\n\n"
+                "ابتدا آن را با /xapprove منتشر کن "
+                "یا با /xcancel لغو کن."
+            )
+
+            return
+
+        typing(chat_id)
+
+        post_text = x_generate_post(
+            topic,
+            platform,
+            chat_id
+        )
+
+        x_save_pending_post(
+            platform,
+            chat_id,
+            post_text
+        )
+
+        send(
+            chat_id,
+            "📝 پیش‌نویس پست آماده شد:\n\n"
+            + post_text
+            + "\n\n"
+            "برای انتشار همین متن دستور زیر را بفرست:\n"
+            "/xapprove\n\n"
+            "برای لغو:\n"
+            "/xcancel\n\n"
+            "⚠️ تا وقتی /xapprove را نفرستی، هیچ پستی منتشر نمی‌شود."
+        )
+
+    except Exception as error:
+
+        app.logger.exception(
+            "X post generation failed"
+        )
+
+        send(
+            chat_id,
+            "❌ ساخت پیش‌نویس ناموفق بود.\n"
+            "نوع خطا: "
+            + type(error).__name__
+        )
+
+
+def handle_xapprove(chat_id, platform, send, typing):
+
+    if not X_CONFIGURED:
+
+        send(
+            chat_id,
+            "⚠️ تنظیمات X کامل نیست."
+        )
+
+        return
+
+    pending = x_get_pending_post(
+        platform,
+        chat_id
+    )
+
+    if not pending:
+
+        send(
+            chat_id,
+            "📝 پیش‌نویس آماده انتشاری وجود ندارد.\n"
+            "ابتدا از /xpost استفاده کن."
+        )
+
+        return
+
+    try:
+
+        typing(chat_id)
+
+        result = x_publish_post(
+            pending["post_text"]
+        )
+
+        tweet_id = result.get("id")
+
+        if not tweet_id:
+
+            raise RuntimeError(
+                "X did not return a post ID"
+            )
+
+        try:
+
+            x_update_pending_post(
+                pending["id"],
+                "published"
+            )
+
+        except Exception:
+
+            app.logger.exception(
+                "Post published but pending status update failed"
+            )
+
+            send(
+                chat_id,
+                "⚠️ پست در X منتشر شد، اما وضعیت پیش‌نویس "
+                "در Supabase به‌روزرسانی نشد.\n"
+                "برای جلوگیری از انتشار تکراری، دوباره "
+                "/xapprove را اجرا نکن."
+            )
+
+            return
+
+        tokens = x_get_saved_tokens() or {}
+
+        username = tokens.get("username", "")
+
+        post_url = (
+            "https://x.com/"
+            + username
+            + "/status/"
+            + str(tweet_id)
+            if username else
+            "https://x.com/i/web/status/"
+            + str(tweet_id)
+        )
+
+        send(
+            chat_id,
+            "✅ پست با موفقیت در X منتشر شد!\n\n"
+            + post_url
+        )
+
+    except Exception as error:
+
+        app.logger.exception(
+            "X post approval/publishing failed"
+        )
+
+        send(
+            chat_id,
+            "❌ انتشار پست انجام نشد.\n"
+            "نوع خطا: "
+            + str(error)
+        )
+
+
+def handle_xcancel(chat_id, platform, send):
+
+    pending = x_get_pending_post(
+        platform,
+        chat_id
+    )
+
+    if not pending:
+
+        send(
+            chat_id,
+            "پیش‌نویس فعالی برای لغو وجود ندارد."
+        )
+
+        return
+
+    try:
+
+        x_update_pending_post(
+            pending["id"],
+            "cancelled"
+        )
+
+        send(
+            chat_id,
+            "🗑 پیش‌نویس با موفقیت لغو شد."
+        )
+
+    except Exception as error:
+
+        app.logger.exception(
+            "Could not cancel X pending post"
+        )
+
+        send(
+            chat_id,
+            "❌ لغو پیش‌نویس ناموفق بود.\n"
+            "نوع خطا: "
+            + type(error).__name__
+        )
 
 
 # ==========================================
@@ -1255,10 +1658,8 @@ Explicitly identify failed agents.
         "agent_responses": results,
         "final_answer": final,
         "status": "success"
-    }
-
-
-# ==========================================
+}
+    # ==========================================
 # OWNER ACCESS CONTROL
 # ==========================================
 
@@ -1283,12 +1684,10 @@ def is_authorized_message(message, platform):
         allowed_id = ""
 
     if not allowed_id:
-
         app.logger.warning(
             "Private mode: owner ID not configured for %s",
             platform
         )
-
         return False
 
     if sender_id is None:
@@ -1327,7 +1726,6 @@ def telegram_api(method, payload):
     )
 
     with urllib.request.urlopen(req, timeout=20) as response:
-
         return json.loads(
             response.read().decode()
         )
@@ -1389,18 +1787,27 @@ def help_text(platform):
 
     return """🤖 به Opportunity AI خوش آمدی!
 
-دستورات:
+دستورات اصلی:
 
 /start - شروع
 /help - راهنما
 /agents - نمایش ایجنت‌ها
 /team - همکاری تیمی
 
-/remember متن - ذخیره در حافظه مشترک پروژه
-/memories - نمایش حافظه‌های ذخیره‌شده
+حافظه پروژه:
+
+/remember متن - ذخیره در حافظه مشترک
+/memories - نمایش حافظه‌ها
+
+اتصال و انتشار در X:
 
 /xconnect - اتصال حساب X
-/xstatus - بررسی وضعیت اتصال X
+/xstatus - بررسی اتصال X
+/xpost موضوع - ساخت پیش‌نویس پست
+/xapprove - تأیید و انتشار پست
+/xcancel - لغو پیش‌نویس
+
+ایجنت‌ها:
 
 /master - Master AI
 /business - Business AI
@@ -1417,7 +1824,10 @@ def help_text(platform):
 
 /team برای جذب اولین مشتری برنامه بده
 
-پیام عادی بفرست تا Master AI پاسخ بدهد.
+/xpost درباره فرصت‌های هوش مصنوعی یک پست جذاب بنویس
+
+نکته:
+هیچ پستی بدون دستور صریح /xapprove منتشر نمی‌شود.
 """
 
 
@@ -1471,12 +1881,16 @@ def process_message(message, send, typing, platform):
         if len(parts) > 1 else ""
     )
 
+    # START / HELP
+
     if command in ("/start", "/help"):
 
         send(chat_id, help_text(platform))
         return
 
-    # X CONNECT COMMAND
+    # ======================================
+    # X CONNECT
+    # ======================================
 
     if command == "/xconnect":
 
@@ -1520,7 +1934,9 @@ def process_message(message, send, typing, platform):
 
         return
 
-    # X STATUS COMMAND
+    # ======================================
+    # X STATUS
+    # ======================================
 
     if command == "/xstatus":
 
@@ -1555,6 +1971,107 @@ def process_message(message, send, typing, platform):
 
         return
 
+    # ======================================
+    # X POST GENERATION
+    # ======================================
+
+    if command == "/xpost":
+
+        if not user_text:
+
+            send(
+                chat_id,
+                "برای ساخت پست، موضوع را بعد از دستور بنویس.\n\n"
+                "مثال:\n"
+                "/xpost درباره فرصت‌های هوش مصنوعی بنویس"
+            )
+
+            return
+
+        try:
+
+            handle_xpost(
+                chat_id,
+                user_text,
+                platform,
+                send,
+                typing
+            )
+
+        except Exception as error:
+
+            app.logger.exception(
+                "X post generation command failed"
+            )
+
+            send(
+                chat_id,
+                "❌ ساخت پیش‌نویس ناموفق بود.\n"
+                "نوع خطا: " + type(error).__name__
+            )
+
+        return
+
+    # ======================================
+    # X POST APPROVAL
+    # ======================================
+
+    if command == "/xapprove":
+
+        try:
+
+            handle_xapprove(
+                chat_id,
+                platform,
+                send,
+                typing
+            )
+
+        except Exception as error:
+
+            app.logger.exception(
+                "X post approval command failed"
+            )
+
+            send(
+                chat_id,
+                "❌ انتشار پست ناموفق بود.\n"
+                "نوع خطا: " + type(error).__name__
+            )
+
+        return
+
+    # ======================================
+    # X POST CANCEL
+    # ======================================
+
+    if command == "/xcancel":
+
+        try:
+
+            handle_xcancel(
+                chat_id,
+                platform,
+                send
+            )
+
+        except Exception as error:
+
+            app.logger.exception(
+                "X post cancellation failed"
+            )
+
+            send(
+                chat_id,
+                "❌ لغو پیش‌نویس ناموفق بود."
+            )
+
+        return
+
+    # ======================================
+    # AGENTS
+    # ======================================
+
     if command == "/agents":
 
         send(
@@ -1564,6 +2081,10 @@ def process_message(message, send, typing, platform):
         )
 
         return
+
+    # ======================================
+    # REMEMBER
+    # ======================================
 
     if command == "/remember":
 
@@ -1596,6 +2117,10 @@ def process_message(message, send, typing, platform):
 
         return
 
+    # ======================================
+    # MEMORIES
+    # ======================================
+
     if command == "/memories":
 
         memories = get_shared_memories(15)
@@ -1619,6 +2144,10 @@ def process_message(message, send, typing, platform):
             )
 
         return
+
+    # ======================================
+    # TEAM
+    # ======================================
 
     if command == "/team":
 
@@ -1685,6 +2214,10 @@ def process_message(message, send, typing, platform):
 
         return
 
+    # ======================================
+    # INDIVIDUAL AGENTS
+    # ======================================
+
     if command in TELEGRAM_COMMANDS:
 
         if not user_text:
@@ -1733,6 +2266,10 @@ def process_message(message, send, typing, platform):
         )
 
         return
+
+    # ======================================
+    # DEFAULT MASTER AI
+    # ======================================
 
     typing(chat_id)
 
@@ -2078,6 +2615,7 @@ def health():
     x_status = x_connection_status()
 
     return jsonify({
+
         "status": "healthy",
         "project": PROJECT,
         "ai_provider": AI_PROVIDER,
@@ -2089,6 +2627,7 @@ def health():
         "x_configured": X_CONFIGURED,
         "x_connected": x_status.get("connected", False),
         "time": datetime.now(timezone.utc).isoformat()
+
     })
 
 
@@ -2124,9 +2663,11 @@ def memory_health():
         )
 
         return jsonify({
+
             "configured": True,
             "connected": True,
             "shared_memory_table": "available"
+
         })
 
     except Exception as error:
@@ -2136,9 +2677,11 @@ def memory_health():
         )
 
         return jsonify({
+
             "configured": True,
             "connected": False,
             "error": type(error).__name__
+
         }), 503
 
 
@@ -2150,10 +2693,12 @@ def memory_health():
 def agents():
 
     return jsonify({
+
         "project": PROJECT,
         "agents": list(AGENTS.keys()),
         "count": len(AGENTS),
         "status": "ONLINE"
+
     })
 
 
@@ -2171,12 +2716,14 @@ def project():
         }), 403
 
     return jsonify({
+
         "project": PROJECT,
         "ai_provider": AI_PROVIDER,
         "model": MODEL,
         "agents": list(AGENTS.keys()),
         "memory": load_project_memory(),
         "status": "ONLINE"
+
     })
 
 
@@ -2202,8 +2749,10 @@ def chat():
     if not isinstance(agent, str) or agent not in AGENTS:
 
         return jsonify({
+
             "error": "Unknown agent",
             "available_agents": list(AGENTS)
+
         }), 400
 
     if not isinstance(message, str) or not message.strip():
@@ -2230,11 +2779,13 @@ def chat():
         )
 
         return jsonify({
+
             "project": PROJECT,
             "agent": agent,
             "model": MODEL,
             "reply": answer,
             "status": "success"
+
         })
 
     except Exception:
@@ -2244,8 +2795,10 @@ def chat():
         )
 
         return jsonify({
+
             "error": "AI service is temporarily unavailable",
             "status": "error"
+
         }), 500
 
 
@@ -2294,8 +2847,10 @@ def orchestrate():
         )
 
         return jsonify({
+
             "error": "Team AI service is temporarily unavailable",
             "status": "error"
+
         }), 500
 
 
@@ -2316,4 +2871,4 @@ if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 10000))
-    )
+            )
