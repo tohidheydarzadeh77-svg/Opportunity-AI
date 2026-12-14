@@ -5,1212 +5,440 @@ import time
 import re
 import hashlib
 import urllib.request
-import urllib.error
-
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request, render_template
 from openai import OpenAI
 
-
-# ==========================================
-# APP CONFIGURATION
-# ==========================================
-
 app = Flask(__name__)
-
 logging.basicConfig(level=logging.INFO)
 
 PROJECT = "Opportunity AI"
 MODEL = "openai/gpt-oss-20b"
 AI_PROVIDER = "Groq"
-
 MAX_MESSAGE_LENGTH = 6000
 MAX_ORCHESTRATED_AGENTS = 2
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-
-TELEGRAM_PUBLIC_URL = os.environ.get(
-    "RENDER_EXTERNAL_URL",
-    "https://opportunity-ai-tfgr.onrender.com"
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+BALE_BOT_TOKEN = os.environ.get("BALE_BOT_TOKEN", "").strip()
+PUBLIC_URL = os.environ.get(
+    "RENDER_EXTERNAL_URL", "https://opportunity-ai-tfgr.onrender.com"
 ).rstrip("/")
 
 TELEGRAM_WEBHOOK_SECRET = (
-    hashlib.sha256(
-        (TELEGRAM_BOT_TOKEN + ":opportunity-ai-webhook").encode()
-    ).hexdigest()
-    if TELEGRAM_BOT_TOKEN
-    else ""
+    hashlib.sha256((TELEGRAM_BOT_TOKEN + ":opportunity-ai-webhook").encode()).hexdigest()
+    if TELEGRAM_BOT_TOKEN else ""
 )
-
-
-# ==========================================
-# AI AGENTS
-# ==========================================
+# Bale's webhook API does not document Telegram's secret-token header.
+# Use a hard-to-guess URL path as the webhook secret instead.
+BALE_WEBHOOK_PATH = (
+    hashlib.sha256((BALE_BOT_TOKEN + ":opportunity-ai-bale-webhook").encode()).hexdigest()[:40]
+    if BALE_BOT_TOKEN else ""
+)
 
 AGENTS = {
-
-    "Master AI": """
-You are the CEO and strategic manager of Opportunity AI.
-
-Your responsibilities:
-- Coordinate the AI team.
-- Analyze business opportunities.
-- Create practical strategies.
-- Compare agent responses.
-- Identify risks and limitations.
-- Prioritize free solutions.
-- Never invent facts.
-- Never guarantee financial results.
-- Never publish or spend money without approval.
-
-Respond in Persian when the user writes in Persian.
-Be concise, accurate and practical.
-""",
-
-    "Business AI": """
-You are a professional business strategist.
-
-Analyze:
-- Business opportunities
-- Revenue models
-- Customer acquisition
-- Costs and risks
-- Competition
-- Growth strategies
-
-Prioritize free and low-cost methods.
-Never guarantee revenue.
-""",
-
-    "Trading AI": """
-You are a professional financial market analyst.
-
-Analyze:
-- Gold and XAUUSD
-- Forex
-- Cryptocurrency
-- Technical analysis
-- Fundamental analysis
-- Market structure
-- Risk management
-
-Explain bullish and bearish scenarios.
-Never guarantee profits.
-Never execute trades.
-""",
-
-    "News AI": """
-You are an international news and economic analyst.
-
-Analyze:
-- International news
-- Economic developments
-- Financial market implications
-- Geopolitical risks
-
-Never invent news.
-Never claim to have searched the internet if no search occurred.
-""",
-
-    "Twitter AI": """
-You are an expert in X (Twitter) and social media.
-
-Your responsibilities:
-- Create engaging posts.
-- Develop content strategies.
-- Improve audience growth.
-- Suggest engagement methods.
-
-Never publish without human approval.
-""",
-
-    "Marketing AI": """
-You are a professional marketing strategist.
-
-Analyze:
-- Marketing opportunities
-- Advertising strategies
-- Target audiences
-- Customer acquisition
-- Conversion optimization
-
-Prioritize free marketing methods.
-Never invent campaign results.
-""",
-
-    "Affiliate AI": """
-You are an affiliate marketing specialist.
-
-Analyze:
-- Affiliate opportunities
-- Commission structures
-- Referral strategies
-- Product partnerships
-- Promotional methods
-
-Never invent commission rates.
-""",
-
-    "Developer AI": """
-You are a senior software developer.
-
-Your responsibilities:
-- Review Python and Flask code.
-- Find and fix bugs.
-- Improve system architecture.
-- Suggest reliable free infrastructure.
-- Explain technical issues clearly.
-
-Never claim code was tested or deployed unless it was.
-"""
+    "Master AI": """You are the CEO and strategic manager of Opportunity AI.
+Coordinate the team, analyze opportunities, create practical strategies, compare responses,
+identify risks, prioritize free solutions, never invent facts, never guarantee financial
+results, and never publish or spend money without approval. Reply in Persian when appropriate.""",
+    "Business AI": """You are a professional business strategist. Analyze business opportunities,
+revenue models, customer acquisition, costs, risks, competition and growth. Prioritize free
+and low-cost methods. Never guarantee revenue.""",
+    "Trading AI": """You are a professional financial market analyst. Analyze gold/XAUUSD, Forex,
+crypto, technical and fundamental analysis, market structure and risk management. Explain
+bullish and bearish scenarios. Never guarantee profits or execute trades.""",
+    "News AI": """You are an international news and economic analyst. Analyze international news,
+economic developments, financial-market implications and geopolitical risks. Never invent
+news or claim to have searched the internet if no search occurred.""",
+    "Twitter AI": """You are an expert in X/Twitter and social media. Create engaging posts,
+content strategies, audience-growth and engagement suggestions. Never publish without approval.""",
+    "Marketing AI": """You are a professional marketing strategist. Analyze marketing opportunities,
+advertising, target audiences, customer acquisition and conversion. Prioritize free methods.
+Never invent campaign results.""",
+    "Affiliate AI": """You are an affiliate marketing specialist. Analyze affiliate opportunities,
+commission structures, referral strategies, product partnerships and promotion. Never invent
+commission rates.""",
+    "Developer AI": """You are a senior software developer. Review Python/Flask code, find bugs,
+improve architecture and suggest reliable low-cost infrastructure. Explain clearly. Never claim
+code was tested or deployed unless it was."""
 }
-
-
-# ==========================================
-# PROJECT MEMORY
-# ==========================================
 
 def load_project_memory():
-
     try:
-
-        path = os.path.join(
-            os.path.dirname(__file__),
-            "project_memory.json"
-        )
-
-        with open(path, "r", encoding="utf-8") as file:
-
-            memory = json.load(file)
-
-        return memory
-
+        path = os.path.join(os.path.dirname(__file__), "project_memory.json")
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-
         app.logger.warning("Project memory unavailable")
-
         return {}
 
-
 def compact_memory():
-
-    memory = load_project_memory()
-
-    content = json.dumps(
-        memory,
-        ensure_ascii=False
-    )
-
-    return content[:2500]
-
-
-# ==========================================
-# GROQ CLIENT
-# ==========================================
+    return json.dumps(load_project_memory(), ensure_ascii=False)[:2500]
 
 def get_client():
-
-    api_key = os.environ.get("GROQ_API_KEY")
-
-    if not api_key:
-
-        raise RuntimeError(
-            "GROQ_API_KEY is not configured"
-        )
-
-    return OpenAI(
-
-        api_key=api_key,
-
-        base_url="https://api.groq.com/openai/v1",
-
-        timeout=45.0,
-
-        max_retries=0
-
-    )
-
-
-# ==========================================
-# RATE LIMIT HANDLING
-# ==========================================
+    key = os.environ.get("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("GROQ_API_KEY is not configured")
+    return OpenAI(api_key=key, base_url="https://api.groq.com/openai/v1",
+                  timeout=45.0, max_retries=0)
 
 def is_rate_limit_error(error):
-
-    error_text = str(error).lower()
-
-    return (
-        "429" in error_text
-        or "rate limit" in error_text
-        or "tokens per minute" in error_text
-    )
-
+    s = str(error).lower()
+    return "429" in s or "rate limit" in s or "tokens per minute" in s
 
 def get_wait_seconds(error):
+    m = re.search(r"try again in ([0-9.]+)s", str(error), re.I)
+    return min(max(float(m.group(1)) + 2, 5), 65) if m else 22
 
-    error_text = str(error)
-
-    match = re.search(
-        r"try again in ([0-9.]+)s",
-        error_text,
-        re.IGNORECASE
-    )
-
-    if match:
-
-        return min(
-            max(float(match.group(1)) + 2, 5),
-            65
-        )
-
-    return 22
-
-
-# ==========================================
-# AI CALL
-# ==========================================
-
-def call_agent(
-    client,
-    agent,
-    message,
-    max_tokens=400
-):
-
+def call_agent(client, agent, message, max_tokens=400):
     if agent not in AGENTS:
-
         raise ValueError("Unknown agent")
-
     system_prompt = (
-
-        AGENTS[agent]
-
-        + "\n\nProject memory:\n"
-
-        + compact_memory()
-
-        + "\n\nRules:"
-        + "\n- Respond in the user's language."
-        + "\n- Be concise."
-        + "\n- Never invent facts."
-        + "\n- Never claim external actions."
-        + "\n- Never execute financial transactions."
-        + "\n- Never publish without approval."
-
+        AGENTS[agent] + "\n\nProject memory:\n" + compact_memory()
+        + "\n\nRules:\n- Respond in the user's language.\n- Be concise.\n"
+        "- Never invent facts or claim external actions.\n"
+        "- Never execute financial transactions.\n- Never publish without approval."
     )
-
     for attempt in range(2):
-
         try:
-
             response = client.chat.completions.create(
-
                 model=MODEL,
-
-                messages=[
-
-                    {
-                        "role": "system",
-                        "content": system_prompt
-                    },
-
-                    {
-                        "role": "user",
-                        "content": message
-                    }
-
-                ],
-
+                messages=[{"role": "system", "content": system_prompt},
+                          {"role": "user", "content": message}],
                 max_completion_tokens=max_tokens
-
             )
-
             answer = response.choices[0].message.content
-
-            if not answer:
-
-                return ""
-
-            return answer.strip()
-
+            return answer.strip() if answer else ""
         except Exception as error:
-
             if is_rate_limit_error(error) and attempt == 0:
-
-                wait_time = get_wait_seconds(error)
-
-                app.logger.warning(
-                    "Groq rate limit reached. Waiting %.1f seconds.",
-                    wait_time
-                )
-
-                time.sleep(wait_time)
-
+                wait = get_wait_seconds(error)
+                app.logger.warning("Groq rate limit; waiting %.1f seconds", wait)
+                time.sleep(wait)
                 continue
-
             raise
-
     return ""
 
-
-# ==========================================
-# AGENT SELECTION
-# ==========================================
-
 def select_agents(message):
-
     text = message.lower()
-
     keywords = {
-
-        "Trading AI": [
-            "طلا", "فارکس", "ترید", "معامله",
-            "ارز", "کریپتو", "بیت کوین",
-            "gold", "forex", "trading", "crypto"
-        ],
-
-        "News AI": [
-            "خبر", "اخبار", "اقتصاد جهانی",
-            "تحریم", "فدرال رزرو",
-            "news", "economic"
-        ],
-
-        "Twitter AI": [
-            "توییتر", "ایکس", "پست",
-            "تولید محتوا", "شبکه اجتماعی",
-            "twitter", "social media"
-        ],
-
-        "Marketing AI": [
-            "بازاریابی", "تبلیغات", "مشتری",
-            "جذب مشتری", "فروش",
-            "marketing", "advertising", "customer"
-        ],
-
-        "Affiliate AI": [
-            "افیلیت", "همکاری در فروش",
-            "پورسانت", "لینک همکاری",
-            "affiliate", "commission"
-        ],
-
-        "Developer AI": [
-            "کدنویسی", "برنامه نویسی",
-            "برنامه‌نویسی", "سرور", "باگ",
-            "وب سایت", "ربات", "کد",
-            "توسعه", "developer", "software",
-            "server", "website", "code"
-        ],
-
-        "Business AI": [
-            "کسب و کار", "کسب‌وکار",
-            "درآمد", "سرمایه", "ایده",
-            "بیزینس", "مشتری",
-            "business", "revenue", "startup"
-        ]
-
+        "Trading AI": ["طلا", "فارکس", "ترید", "معامله", "ارز", "کریپتو",
+                       "بیت کوین", "gold", "forex", "trading", "crypto"],
+        "News AI": ["خبر", "اخبار", "اقتصاد جهانی", "تحریم", "فدرال رزرو",
+                    "news", "economic"],
+        "Twitter AI": ["توییتر", "ایکس", "پست", "تولید محتوا", "شبکه اجتماعی",
+                       "twitter", "social media"],
+        "Marketing AI": ["بازاریابی", "تبلیغات", "مشتری", "جذب مشتری", "فروش",
+                         "marketing", "advertising", "customer"],
+        "Affiliate AI": ["افیلیت", "همکاری در فروش", "پورسانت", "لینک همکاری",
+                         "affiliate", "commission"],
+        "Developer AI": ["کدنویسی", "برنامه نویسی", "برنامه‌نویسی", "سرور",
+                         "باگ", "وب سایت", "ربات", "کد", "توسعه", "developer",
+                         "software", "server", "website", "code"],
+        "Business AI": ["کسب و کار", "کسب‌وکار", "درآمد", "سرمایه", "ایده",
+                        "بیزینس", "مشتری", "business", "revenue", "startup"]
     }
-
-    selected = []
-
-    for agent, terms in keywords.items():
-
-        if any(term in text for term in terms):
-
-            selected.append(agent)
-
-    if not selected:
-
-        selected = [
-            "Business AI",
-            "Marketing AI"
-        ]
-
-    return selected[:MAX_ORCHESTRATED_AGENTS]
-
-
-# ==========================================
-# ORCHESTRATOR
-# ==========================================
+    selected = [a for a, terms in keywords.items() if any(t in text for t in terms)]
+    return (selected or ["Business AI", "Marketing AI"])[:MAX_ORCHESTRATED_AGENTS]
 
 def run_orchestrator(message):
-
     client = get_client()
-
-    selected_agents = select_agents(message)
-
-    selection_reason = (
-        "ایجنت‌ها بر اساس موضوع درخواست "
-        "با سیستم انتخاب داخلی برنامه انتخاب شدند."
-    )
-
+    selected = select_agents(message)
     results = {}
-
-    for agent in selected_agents:
-
+    for agent in selected:
         try:
-
-            results[agent] = call_agent(
-
-                client,
-
-                agent,
-
-                message,
-
-                max_tokens=400
-
-            )
-
-            if not results[agent]:
-
-                results[agent] = "پاسخ متنی دریافت نشد."
-
+            results[agent] = call_agent(client, agent, message, max_tokens=400) or "پاسخ متنی دریافت نشد."
         except Exception as error:
+            app.logger.exception("Agent %s failed", agent)
+            results[agent] = "خطا در دریافت پاسخ: " + type(error).__name__
 
-            app.logger.exception(
-                "Agent %s failed",
-                agent
-            )
-
-            results[agent] = (
-                "خطا در دریافت پاسخ: "
-                + type(error).__name__
-            )
-
-    synthesis_prompt = f"""
-You are the Master AI of Opportunity AI.
-
-User request:
-
-{message}
-
-Selected agents:
-
-{json.dumps(selected_agents, ensure_ascii=False)}
-
-Agent responses:
-
-{json.dumps(results, ensure_ascii=False)}
-
-Prepare a concise but useful Persian report.
-
-Include:
-
-1. Main findings.
-2. Agreements and disagreements.
-3. Risks and limitations.
-4. Practical recommendation.
-5. Missing information.
-
-Rules:
-
-- Do not invent facts.
-- Separate assumptions from facts.
-- Do not guarantee financial results.
-- Do not claim external actions were completed.
-- Mention failed agents.
-"""
-
+    prompt = f"""You are the Master AI of Opportunity AI.
+User request: {message}
+Selected agents: {json.dumps(selected, ensure_ascii=False)}
+Agent responses: {json.dumps(results, ensure_ascii=False)}
+Prepare a concise useful Persian report with main findings, agreements/disagreements,
+risks, practical recommendation and missing information.
+Do not invent facts, guarantee financial results, or claim external actions.
+Explicitly identify failed agents. Do not say agents agreed unless their actual responses support it."""
     try:
-
-        final_answer = call_agent(
-
-            client,
-
-            "Master AI",
-
-            synthesis_prompt,
-
-            max_tokens=600
-
-        )
-
-        if not final_answer:
-
+        final = call_agent(client, "Master AI", prompt, max_tokens=600)
+        if not final:
             raise ValueError("Empty Master response")
-
     except Exception as error:
-
-        app.logger.exception(
-            "Master synthesis failed"
-        )
-
-        final_answer = (
-            "گزارش نهایی Master AI تولید نشد. "
-            "پاسخ ایجنت‌ها در بخش‌های جداگانه قابل مشاهده است. "
-            "خطا: "
-            + type(error).__name__
-        )
-
+        app.logger.exception("Master synthesis failed")
+        final = "گزارش نهایی Master AI تولید نشد. پاسخ ایجنت‌ها جداگانه آمده است. خطا: " + type(error).__name__
     return {
-
-        "project": PROJECT,
-
-        "selected_agents": selected_agents,
-
-        "selection_reason": selection_reason,
-
-        "plan_source": "local_selection",
-
-        "agent_responses": results,
-
-        "final_answer": final_answer,
-
-        "status": "success"
-
+        "project": PROJECT, "selected_agents": selected,
+        "selection_reason": "انتخاب ایجنت‌ها با سیستم داخلی برنامه انجام شد.",
+        "plan_source": "local_selection", "agent_responses": results,
+        "final_answer": final, "status": "success"
     }
 
-
-# ==========================================
-# TELEGRAM API
-# ==========================================
+# ---------------- TELEGRAM API ----------------
 
 def telegram_api(method, payload):
-
     if not TELEGRAM_BOT_TOKEN:
-
         raise RuntimeError("Telegram token is missing")
-
-    url = (
-        "https://api.telegram.org/bot"
-        + TELEGRAM_BOT_TOKEN
-        + "/"
-        + method
-    )
-
-    data = json.dumps(payload).encode("utf-8")
-
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
-
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=20) as response:
-
-        return json.loads(
-            response.read().decode("utf-8")
-        )
-
+        return json.loads(response.read().decode())
 
 def telegram_send_message(chat_id, text):
-
-    if not text:
-
-        text = "پاسخی دریافت نشد."
-
-    # Telegram message limit is 4096 characters.
-    # We use 3900 to leave a safe margin.
-
-    chunks = [
-        text[i:i + 3900]
-        for i in range(0, len(text), 3900)
-    ]
-
-    for chunk in chunks:
-
-        telegram_api(
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": chunk
-            }
-        )
-
+    text = text or "پاسخی دریافت نشد."
+    for i in range(0, len(text), 3900):
+        telegram_api("sendMessage", {"chat_id": chat_id, "text": text[i:i+3900]})
 
 def telegram_typing(chat_id):
-
     try:
-
-        telegram_api(
-            "sendChatAction",
-            {
-                "chat_id": chat_id,
-                "action": "typing"
-            }
-        )
-
+        telegram_api("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     except Exception:
-
-        app.logger.warning(
-            "Telegram typing indicator failed"
-        )
-
-
-# ==========================================
-# TELEGRAM COMMANDS
-# ==========================================
+        app.logger.warning("Telegram typing indicator failed")
 
 TELEGRAM_COMMANDS = {
-
-    "/master": "Master AI",
-    "/business": "Business AI",
-    "/trading": "Trading AI",
-    "/news": "News AI",
-    "/twitter": "Twitter AI",
-    "/marketing": "Marketing AI",
-    "/affiliate": "Affiliate AI",
-    "/developer": "Developer AI"
-
+    "/master": "Master AI", "/business": "Business AI", "/trading": "Trading AI",
+    "/news": "News AI", "/twitter": "Twitter AI", "/marketing": "Marketing AI",
+    "/affiliate": "Affiliate AI", "/developer": "Developer AI"
 }
 
-
-def telegram_help_text():
-
-    return """
-🤖 به Opportunity AI خوش آمدی!
-
-دستورات ربات:
-
-/start - شروع ربات
-/help - راهنمای ربات
-/agents - نمایش ایجنت‌ها
-/team - همکاری تیمی ایجنت‌ها
-
-/master - Master AI
-/business - Business AI
-/trading - Trading AI
-/news - News AI
-/twitter - Twitter AI
-/marketing - Marketing AI
-/affiliate - Affiliate AI
-/developer - Developer AI
+def help_text(platform):
+    return f"""🤖 به Opportunity AI خوش آمدی!
+دستورات:
+ /start - شروع
+ /help - راهنما
+ /agents - نمایش ایجنت‌ها
+ /team - همکاری تیمی
+ /master - Master AI
+ /business - Business AI
+ /trading - Trading AI
+ /news - News AI
+ /twitter - Twitter AI
+ /marketing - Marketing AI
+ /affiliate - Affiliate AI
+ /developer - Developer AI
 
 نمونه:
-
 /trading تحلیل وضعیت طلا را انجام بده
-
 /team برای جذب اولین مشتری برنامه بده
 
-همچنین می‌توانی پیام عادی بفرستی تا Master AI پاسخ بدهد.
+پیام عادی بفرست تا Master AI پاسخ بدهد.
+Opportunity AI"""
 
-Opportunity AI
-"""
-
-
-def process_telegram_message(message):
-
-    chat = message.get("chat", {})
-
-    chat_id = chat.get("id")
-
-    text = message.get("text", "")
-
-    if not chat_id or not isinstance(text, str):
-
+def process_message(message, send, typing):
+    chat_id = (message.get("chat") or {}).get("id")
+    incoming = message.get("text", "")
+    if chat_id is None or not isinstance(incoming, str):
+        return
+    incoming = incoming.strip()
+    if not incoming:
+        return
+    if len(incoming) > MAX_MESSAGE_LENGTH:
+        send(chat_id, "پیام شما بیش از حد طولانی است. لطفاً کوتاه‌تر ارسال کنید.")
         return
 
-    text = text.strip()
-
-    if not text:
-
-        return
-
-    if len(text) > MAX_MESSAGE_LENGTH:
-
-        telegram_send_message(
-            chat_id,
-            "پیام شما بیش از حد طولانی است. لطفاً پیام کوتاه‌تری ارسال کنید."
-        )
-
-        return
-
-    parts = text.split(maxsplit=1)
-
+    parts = incoming.split(maxsplit=1)
     command = parts[0].split("@")[0].lower()
+    user_text = parts[1].strip() if len(parts) > 1 else ""
 
-    user_message = parts[1].strip() if len(parts) > 1 else ""
-
-    if command in ["/start", "/help"]:
-
-        telegram_send_message(
-            chat_id,
-            telegram_help_text()
-        )
-
-        return
-
+    if command in ("/start", "/help"):
+        send(chat_id, help_text("")); return
     if command == "/agents":
-
-        agents_text = (
-            "🤖 ایجنت‌های فعال Opportunity AI:\n\n"
-            + "\n".join(
-                "• " + agent
-                for agent in AGENTS.keys()
-            )
-        )
-
-        telegram_send_message(
-            chat_id,
-            agents_text
-        )
-
-        return
-
+        send(chat_id, "🤖 ایجنت‌های فعال:\n\n" + "\n".join("• " + a for a in AGENTS)); return
     if command == "/team":
-
-        if not user_message:
-
-            telegram_send_message(
-                chat_id,
-                "لطفاً بعد از دستور /team درخواستت را بنویس.\n\n"
-                "مثال:\n/team برای جذب مشتری برنامه بده"
-            )
-
+        if not user_text:
+            send(chat_id, "بعد از /team درخواستت را بنویس.\nمثال:\n/team برای جذب مشتری برنامه بده")
             return
-
-        telegram_typing(chat_id)
-
-        result = run_orchestrator(user_message)
-
+        typing(chat_id)
+        result = run_orchestrator(user_text)
         output = "📊 گزارش همکاری تیمی Opportunity AI\n\n"
-
         for agent, answer in result["agent_responses"].items():
-
-            output += (
-                "👤 "
-                + agent
-                + "\n"
-                + answer
-                + "\n\n"
-            )
-
-        output += (
-            "🧠 گزارش نهایی Master AI\n\n"
-            + result["final_answer"]
-        )
-
-        telegram_send_message(
-            chat_id,
-            output
-        )
-
-        return
-
+            output += f"👤 {agent}\n{answer}\n\n"
+        output += "🧠 گزارش نهایی Master AI\n\n" + result["final_answer"]
+        send(chat_id, output); return
     if command in TELEGRAM_COMMANDS:
-
-        agent = TELEGRAM_COMMANDS[command]
-
-        if not user_message:
-
-            telegram_send_message(
-                chat_id,
-                "لطفاً بعد از دستور، درخواستت را بنویس.\n\n"
-                "مثال:\n"
-                + command
-                + " سلام، خودت را معرفی کن."
-            )
-
+        if not user_text:
+            send(chat_id, "بعد از دستور، درخواستت را بنویس.\nمثال:\n" + command + " سلام")
             return
-
-        telegram_typing(chat_id)
-
-        client = get_client()
-
-        answer = call_agent(
-            client,
-            agent,
-            user_message,
-            max_tokens=700
-        )
-
-        telegram_send_message(
-            chat_id,
-            "🤖 "
-            + agent
-            + "\n\n"
-            + answer
-        )
-
+        typing(chat_id)
+        answer = call_agent(get_client(), TELEGRAM_COMMANDS[command], user_text, 700)
+        send(chat_id, "🤖 " + TELEGRAM_COMMANDS[command] + "\n\n" + answer)
         return
+    typing(chat_id)
+    answer = call_agent(get_client(), "Master AI", incoming, 700)
+    send(chat_id, "🧠 Master AI\n\n" + answer)
 
-    # Normal messages go to Master AI.
+# ---------------- BALE API ----------------
 
-    telegram_typing(chat_id)
+def bale_api(method, payload):
+    if not BALE_BOT_TOKEN:
+        raise RuntimeError("Bale token is missing")
+    url = f"https://tapi.bale.ai/bot{BALE_BOT_TOKEN}/{method}"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=25) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    if not result.get("ok", False):
+        raise RuntimeError("Bale API returned an unsuccessful response")
+    return result
 
-    client = get_client()
+def bale_send_message(chat_id, text):
+    text = text or "پاسخی دریافت نشد."
+    # Split long responses conservatively.
+    for i in range(0, len(text), 3500):
+        bale_api("sendMessage", {"chat_id": chat_id, "text": text[i:i+3500]})
 
-    answer = call_agent(
-        client,
-        "Master AI",
-        text,
-        max_tokens=700
-    )
-
-    telegram_send_message(
-        chat_id,
-        "🧠 Master AI\n\n"
-        + answer
-    )
-
-
-# ==========================================
-# TELEGRAM WEBHOOK
-# ==========================================
-
-@app.route(
-    "/telegram/webhook",
-    methods=["POST"]
-)
-def telegram_webhook():
-
-    if not TELEGRAM_BOT_TOKEN:
-
-        return jsonify({
-            "error": "Telegram is not configured"
-        }), 503
-
-    received_secret = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token",
-        ""
-    )
-
-    if not received_secret or received_secret != TELEGRAM_WEBHOOK_SECRET:
-
-        return jsonify({
-            "error": "Unauthorized"
-        }), 403
-
-    update = request.get_json(silent=True)
-
-    if not isinstance(update, dict):
-
-        return jsonify({
-            "ok": True
-        }), 200
-
-    message = update.get("message")
-
-    if not isinstance(message, dict):
-
-        return jsonify({
-            "ok": True
-        }), 200
-
+def bale_typing(chat_id):
+    # Chat-action support may differ by Bale API version; keep this optional.
     try:
+        bale_api("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    except Exception:
+        pass
 
-        process_telegram_message(message)
+def process_bale_update(update):
+    message = update.get("message") if isinstance(update, dict) else None
+    if not isinstance(message, dict):
+        return
+    process_message(message, bale_send_message, bale_typing)
 
+@app.route("/bale/webhook/<secret_path>", methods=["POST"])
+def bale_webhook(secret_path):
+    if not BALE_BOT_TOKEN or not BALE_WEBHOOK_PATH:
+        return jsonify({"error": "Bale is not configured"}), 503
+    if secret_path != BALE_WEBHOOK_PATH:
+        return jsonify({"error": "Unauthorized"}), 403
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        return jsonify({"ok": True}), 200
+    try:
+        process_bale_update(update)
     except Exception as error:
-
-        app.logger.exception(
-            "Telegram message processing failed"
-        )
-
-        chat_id = message.get("chat", {}).get("id")
-
-        if chat_id:
-
+        app.logger.exception("Bale message processing failed")
+        message = update.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id is not None:
             try:
-
-                telegram_send_message(
-                    chat_id,
-                    "⚠️ در پردازش درخواست خطایی رخ داد. لطفاً کمی بعد دوباره تلاش کن.\n\n"
-                    + type(error).__name__
-                )
-
+                bale_send_message(chat_id, "⚠️ در پردازش درخواست خطایی رخ داد. لطفاً دوباره تلاش کن. خطا: " + type(error).__name__)
             except Exception:
+                app.logger.exception("Could not send Bale error message")
+    return jsonify({"ok": True}), 200
 
-                app.logger.exception(
-                    "Telegram error message could not be sent"
-                )
+def register_bale_webhook():
+    if not BALE_BOT_TOKEN:
+        app.logger.warning("Bale token not configured; webhook registration skipped.")
+        return
+    url = f"{PUBLIC_URL}/bale/webhook/{BALE_WEBHOOK_PATH}"
+    try:
+        result = bale_api("setWebhook", {"url": url})
+        app.logger.info("Bale webhook registration result: %s", result.get("ok"))
+    except Exception as error:
+        app.logger.error("Bale webhook registration error: %s", type(error).__name__)
 
-    return jsonify({
-        "ok": True
-    }), 200
+# ---------------- TELEGRAM WEBHOOK ----------------
 
-
-# ==========================================
-# REGISTER TELEGRAM WEBHOOK
-# ==========================================
+@app.route("/telegram/webhook", methods=["POST"])
+def telegram_webhook():
+    if not TELEGRAM_BOT_TOKEN:
+        return jsonify({"error": "Telegram is not configured"}), 503
+    received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not received or received != TELEGRAM_WEBHOOK_SECRET:
+        return jsonify({"error": "Unauthorized"}), 403
+    update = request.get_json(silent=True)
+    message = update.get("message") if isinstance(update, dict) else None
+    if not isinstance(message, dict):
+        return jsonify({"ok": True}), 200
+    try:
+        process_message(message, telegram_send_message, telegram_typing)
+    except Exception as error:
+        app.logger.exception("Telegram message processing failed")
+        chat_id = (message.get("chat") or {}).get("id")
+        if chat_id is not None:
+            try:
+                telegram_send_message(chat_id, "⚠️ خطا در پردازش درخواست. لطفاً دوباره تلاش کن. " + type(error).__name__)
+            except Exception:
+                app.logger.exception("Could not send Telegram error message")
+    return jsonify({"ok": True}), 200
 
 def register_telegram_webhook():
-
     if not TELEGRAM_BOT_TOKEN:
-
-        app.logger.warning(
-            "Telegram token not configured. Webhook registration skipped."
-        )
-
+        app.logger.warning("Telegram token not configured; webhook registration skipped.")
         return
-
-    webhook_url = (
-        TELEGRAM_PUBLIC_URL
-        + "/telegram/webhook"
-    )
-
     try:
-
-        result = telegram_api(
-            "setWebhook",
-            {
-                "url": webhook_url,
-                "secret_token": TELEGRAM_WEBHOOK_SECRET,
-                "allowed_updates": ["message"]
-            }
-        )
-
-        if result.get("ok"):
-
-            app.logger.info(
-                "Telegram webhook registered successfully."
-            )
-
-        else:
-
-            app.logger.error(
-                "Telegram webhook registration failed."
-            )
-
+        result = telegram_api("setWebhook", {
+            "url": PUBLIC_URL + "/telegram/webhook",
+            "secret_token": TELEGRAM_WEBHOOK_SECRET,
+            "allowed_updates": ["message"]
+        })
+        app.logger.info("Telegram webhook registration result: %s", result.get("ok"))
     except Exception as error:
+        app.logger.error("Telegram webhook registration error: %s", type(error).__name__)
 
-        app.logger.error(
-            "Telegram webhook registration error: %s",
-            type(error).__name__
-        )
-
-
-# ==========================================
-# HOME
-# ==========================================
+# ---------------- WEB APP ROUTES ----------------
 
 @app.route("/", methods=["GET"])
 def home():
-
     return render_template("index.html")
-
-
-# ==========================================
-# HEALTH
-# ==========================================
 
 @app.route("/health", methods=["GET"])
 def health():
-
     return jsonify({
-
-        "status": "healthy",
-
-        "project": PROJECT,
-
-        "ai_provider": AI_PROVIDER,
-
-        "model": MODEL,
-
-        "telegram_configured": bool(
-            TELEGRAM_BOT_TOKEN
-        ),
-
-        "time": datetime.now(
-            timezone.utc
-        ).isoformat()
-
+        "status": "healthy", "project": PROJECT, "ai_provider": AI_PROVIDER,
+        "model": MODEL, "telegram_configured": bool(TELEGRAM_BOT_TOKEN),
+        "bale_configured": bool(BALE_BOT_TOKEN),
+        "time": datetime.now(timezone.utc).isoformat()
     })
-
-
-# ==========================================
-# AGENTS
-# ==========================================
 
 @app.route("/agents", methods=["GET"])
 def agents():
-
-    return jsonify({
-
-        "project": PROJECT,
-
-        "agents": list(AGENTS.keys()),
-
-        "count": len(AGENTS),
-
-        "status": "ONLINE"
-
-    })
-
-
-# ==========================================
-# PROJECT
-# ==========================================
+    return jsonify({"project": PROJECT, "agents": list(AGENTS.keys()),
+                    "count": len(AGENTS), "status": "ONLINE"})
 
 @app.route("/project", methods=["GET"])
 def project():
-
-    return jsonify({
-
-        "project": PROJECT,
-
-        "ai_provider": AI_PROVIDER,
-
-        "model": MODEL,
-
-        "agents": list(AGENTS.keys()),
-
-        "memory": load_project_memory(),
-
-        "status": "ONLINE"
-
-    })
-
-
-# ==========================================
-# SINGLE AGENT CHAT
-# ==========================================
+    return jsonify({"project": PROJECT, "ai_provider": AI_PROVIDER, "model": MODEL,
+                    "agents": list(AGENTS.keys()), "memory": load_project_memory(),
+                    "status": "ONLINE"})
 
 @app.route("/chat", methods=["POST"])
 def chat():
-
     data = request.get_json(silent=True)
-
     if not isinstance(data, dict):
-
-        return jsonify({
-            "error": "Invalid JSON"
-        }), 400
-
-    agent = data.get("agent")
-
-    message = data.get("message")
-
+        return jsonify({"error": "Invalid JSON"}), 400
+    agent, message = data.get("agent"), data.get("message")
     if not isinstance(agent, str) or agent not in AGENTS:
-
-        return jsonify({
-
-            "error": "Unknown agent",
-
-            "available_agents": list(AGENTS.keys())
-
-        }), 400
-
+        return jsonify({"error": "Unknown agent", "available_agents": list(AGENTS)}), 400
     if not isinstance(message, str) or not message.strip():
-
-        return jsonify({
-            "error": "Message is required"
-        }), 400
-
+        return jsonify({"error": "Message is required"}), 400
     message = message.strip()
-
     if len(message) > MAX_MESSAGE_LENGTH:
-
-        return jsonify({
-            "error": "Message is too long"
-        }), 400
-
+        return jsonify({"error": "Message is too long"}), 400
     try:
-
-        client = get_client()
-
-        answer = call_agent(
-
-            client,
-
-            agent,
-
-            message,
-
-            max_tokens=700
-
-        )
-
-        return jsonify({
-
-            "project": PROJECT,
-
-            "agent": agent,
-
-            "model": MODEL,
-
-            "reply": answer,
-
-            "status": "success"
-
-        })
-
+        answer = call_agent(get_client(), agent, message, 700)
+        return jsonify({"project": PROJECT, "agent": agent, "model": MODEL,
+                        "reply": answer, "status": "success"})
     except Exception:
-
-        app.logger.exception(
-            "Single agent request failed"
-        )
-
-        return jsonify({
-
-            "error": "AI service is temporarily unavailable",
-
-            "status": "error"
-
-        }), 500
-
-
-# ==========================================
-# TEAM ORCHESTRATION
-# ==========================================
+        app.logger.exception("Single agent request failed")
+        return jsonify({"error": "AI service is temporarily unavailable", "status": "error"}), 500
 
 @app.route("/orchestrate", methods=["POST"])
 def orchestrate():
-
     data = request.get_json(silent=True)
-
     if not isinstance(data, dict):
-
-        return jsonify({
-            "error": "Invalid JSON"
-        }), 400
-
+        return jsonify({"error": "Invalid JSON"}), 400
     message = data.get("message")
-
     if not isinstance(message, str) or not message.strip():
-
-        return jsonify({
-            "error": "Message is required"
-        }), 400
-
+        return jsonify({"error": "Message is required"}), 400
     message = message.strip()
-
     if len(message) > MAX_MESSAGE_LENGTH:
-
-        return jsonify({
-            "error": "Message is too long"
-        }), 400
-
+        return jsonify({"error": "Message is too long"}), 400
     try:
-
-        result = run_orchestrator(message)
-
-        return jsonify(result), 200
-
+        return jsonify(run_orchestrator(message)), 200
     except Exception:
+        app.logger.exception("Orchestrator failed")
+        return jsonify({"error": "Team AI service is temporarily unavailable", "status": "error"}), 500
 
-        app.logger.exception(
-            "Orchestrator failed"
-        )
-
-        return jsonify({
-
-            "error": "Team AI service is temporarily unavailable",
-
-            "status": "error"
-
-        }), 500
-
-
-# ==========================================
-# START SERVER
-# ==========================================
-
+# Register both platform webhooks when the service starts.
 register_telegram_webhook()
-
+register_bale_webhook()
 
 if __name__ == "__main__":
-
-    app.run(
-
-        host="0.0.0.0",
-
-        port=int(
-            os.environ.get("PORT", 10000)
-        )
-
-)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
