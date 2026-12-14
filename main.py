@@ -4,14 +4,16 @@ import logging
 import time
 import re
 import hashlib
+import secrets
+import base64
 import urllib.request
 import urllib.parse
 
 from urllib.error import HTTPError
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from functools import wraps
 
-from flask import Flask, jsonify, request, render_template
+from flask import Flask, jsonify, request, render_template, redirect
 from openai import OpenAI
 
 
@@ -20,7 +22,6 @@ from openai import OpenAI
 # ==========================================
 
 app = Flask(__name__)
-
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
 logging.basicConfig(level=logging.INFO)
@@ -103,6 +104,40 @@ PUBLIC_URL = os.environ.get(
 
 
 # ==========================================
+# X / TWITTER CONFIGURATION
+# ==========================================
+
+X_CLIENT_ID = os.environ.get(
+    "X_CLIENT_ID", ""
+).strip()
+
+X_CLIENT_SECRET = os.environ.get(
+    "X_CLIENT_SECRET", ""
+).strip()
+
+X_REDIRECT_URI = (
+    PUBLIC_URL + "/x/callback"
+)
+
+X_AUTH_URL = "https://x.com/i/oauth2/authorize"
+X_TOKEN_URL = "https://api.x.com/2/oauth2/token"
+X_API_BASE = "https://api.x.com/2"
+
+X_SCOPES = [
+    "tweet.read",
+    "tweet.write",
+    "users.read",
+    "offline.access"
+]
+
+X_CONFIGURED = bool(
+    X_CLIENT_ID
+    and X_CLIENT_SECRET
+    and SUPABASE_CONFIGURED
+)
+
+
+# ==========================================
 # WEBHOOK SECRETS
 # ==========================================
 
@@ -179,7 +214,8 @@ You are an expert in X/Twitter and social media.
 Create engaging posts, content strategies,
 audience-growth and engagement suggestions.
 
-Never publish without approval.
+Never publish without explicit user approval.
+Never claim to have published a post unless the API confirms success.
 """,
 
     "Marketing AI": """
@@ -218,7 +254,13 @@ Never claim code was tested or deployed unless it was.
 # SUPABASE SHARED MEMORY
 # ==========================================
 
-def supabase_request(method, table, params=None, payload=None):
+def supabase_request(
+    method,
+    table,
+    params=None,
+    payload=None,
+    prefer=None
+):
 
     if not SUPABASE_CONFIGURED:
         return None
@@ -238,7 +280,9 @@ def supabase_request(method, table, params=None, payload=None):
     }
 
     if method == "POST":
-        headers["Prefer"] = "return=minimal"
+        headers["Prefer"] = (
+            prefer or "return=minimal"
+        )
 
     data = (
         json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -252,7 +296,7 @@ def supabase_request(method, table, params=None, payload=None):
         method=method
     )
 
-    with urllib.request.urlopen(req, timeout=12) as response:
+    with urllib.request.urlopen(req, timeout=15) as response:
 
         raw = response.read().decode("utf-8")
 
@@ -457,6 +501,463 @@ def memory_context(platform=None, chat_id=None):
             )
 
     return "\n\n".join(pieces)[:9000]
+
+
+# ==========================================
+# X OAUTH / SUPABASE HELPERS
+# ==========================================
+
+def x_http_request(url, method="GET", payload=None, headers=None):
+
+    request_headers = {
+        "Accept": "application/json"
+    }
+
+    if headers:
+        request_headers.update(headers)
+
+    data = None
+
+    if payload is not None:
+
+        data = urllib.parse.urlencode(
+            payload
+        ).encode("utf-8")
+
+        request_headers["Content-Type"] = (
+            "application/x-www-form-urlencoded"
+        )
+
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=request_headers,
+        method=method
+    )
+
+    try:
+
+        with urllib.request.urlopen(req, timeout=25) as response:
+
+            raw = response.read().decode("utf-8")
+
+            return json.loads(raw) if raw else {}
+
+    except HTTPError as error:
+
+        body = error.read().decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        app.logger.error(
+            "X API HTTP error: %s",
+            error.code
+        )
+
+        raise RuntimeError(
+            "X API request failed with HTTP "
+            + str(error.code)
+        ) from None
+
+
+def x_basic_auth_header():
+
+    raw = (
+        urllib.parse.quote(X_CLIENT_ID, safe="")
+        + ":"
+        + urllib.parse.quote(X_CLIENT_SECRET, safe="")
+    )
+
+    encoded = base64.b64encode(
+        raw.encode("utf-8")
+    ).decode("ascii")
+
+    return "Basic " + encoded
+
+
+def x_save_oauth_state(state, verifier):
+
+    expires_at = (
+        datetime.now(timezone.utc)
+        + timedelta(minutes=10)
+    ).isoformat()
+
+    supabase_request(
+        "POST",
+        "x_oauth_states",
+        payload={
+            "state": state,
+            "code_verifier": verifier,
+            "expires_at": expires_at
+        }
+    )
+
+
+def x_get_oauth_state(state):
+
+    rows = supabase_request(
+        "GET",
+        "x_oauth_states",
+        params={
+            "select": "state,code_verifier,expires_at",
+            "state": "eq." + state,
+            "limit": "1"
+        }
+    ) or []
+
+    return rows[0] if rows else None
+
+
+def x_delete_oauth_state(state):
+
+    supabase_request(
+        "DELETE",
+        "x_oauth_states",
+        params={
+            "state": "eq." + state
+        }
+    )
+
+
+def x_create_authorization_url():
+
+    if not X_CONFIGURED:
+
+        raise RuntimeError(
+            "X credentials or Supabase are not configured"
+        )
+
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(
+            verifier.encode("ascii")
+        ).digest()
+    ).decode("ascii").rstrip("=")
+
+    x_save_oauth_state(
+        state,
+        verifier
+    )
+
+    params = {
+        "response_type": "code",
+        "client_id": X_CLIENT_ID,
+        "redirect_uri": X_REDIRECT_URI,
+        "scope": " ".join(X_SCOPES),
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256"
+    }
+
+    return (
+        X_AUTH_URL
+        + "?"
+        + urllib.parse.urlencode(params)
+    )
+
+
+def x_exchange_code(code, verifier):
+
+    payload = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": X_REDIRECT_URI,
+        "code_verifier": verifier
+    }
+
+    return x_http_request(
+        X_TOKEN_URL,
+        method="POST",
+        payload=payload,
+        headers={
+            "Authorization": x_basic_auth_header()
+        }
+    )
+
+
+def x_get_user(access_token):
+
+    return x_http_request(
+        X_API_BASE + "/users/me",
+        headers={
+            "Authorization": "Bearer " + access_token
+        }
+    )
+
+
+def x_save_tokens(token_data, user_data):
+
+    expires_in = int(
+        token_data.get("expires_in", 7200)
+    )
+
+    expires_at = (
+        datetime.now(timezone.utc)
+        + timedelta(seconds=expires_in)
+    ).isoformat()
+
+    user = user_data.get("data") or {}
+
+    payload = {
+        "id": 1,
+        "access_token": token_data["access_token"],
+        "refresh_token": token_data.get("refresh_token"),
+        "token_type": token_data.get("token_type", "bearer"),
+        "scope": " ".join(token_data.get("scope", []))
+        if isinstance(token_data.get("scope"), list)
+        else str(token_data.get("scope", "")),
+        "expires_at": expires_at,
+        "x_user_id": str(user.get("id", "")),
+        "username": str(user.get("username", "")),
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }
+
+    supabase_request(
+        "POST",
+        "x_oauth_tokens",
+        payload=payload,
+        prefer="resolution=merge-duplicates,return=minimal"
+    )
+
+
+def x_get_saved_tokens():
+
+    rows = supabase_request(
+        "GET",
+        "x_oauth_tokens",
+        params={
+            "select": "id,access_token,refresh_token,token_type,scope,expires_at,x_user_id,username",
+            "id": "eq.1",
+            "limit": "1"
+        }
+    ) or []
+
+    return rows[0] if rows else None
+
+
+def x_refresh_access_token(tokens):
+
+    refresh_token = tokens.get("refresh_token")
+
+    if not refresh_token:
+        raise RuntimeError(
+            "X refresh token is unavailable. Reconnect the account."
+        )
+
+    result = x_http_request(
+        X_TOKEN_URL,
+        method="POST",
+        payload={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token
+        },
+        headers={
+            "Authorization": x_basic_auth_header()
+        }
+    )
+
+    user_data = x_get_user(
+        result["access_token"]
+    )
+
+    x_save_tokens(
+        result,
+        user_data
+    )
+
+    return x_get_saved_tokens()
+
+
+def x_get_valid_access_token():
+
+    tokens = x_get_saved_tokens()
+
+    if not tokens:
+        raise RuntimeError("X account is not connected")
+
+    expires_at = tokens.get("expires_at")
+
+    if expires_at:
+
+        try:
+
+            expiry = datetime.fromisoformat(
+                expires_at.replace("Z", "+00:00")
+            )
+
+            if expiry <= datetime.now(timezone.utc) + timedelta(minutes=2):
+
+                tokens = x_refresh_access_token(tokens)
+
+        except ValueError:
+            pass
+
+    if not tokens:
+        raise RuntimeError("X token is unavailable")
+
+    return tokens["access_token"]
+
+
+def x_connection_status():
+
+    if not X_CONFIGURED:
+        return {
+            "configured": False,
+            "connected": False
+        }
+
+    try:
+
+        tokens = x_get_saved_tokens()
+
+        if not tokens:
+            return {
+                "configured": True,
+                "connected": False
+            }
+
+        return {
+            "configured": True,
+            "connected": True,
+            "username": tokens.get("username", ""),
+            "user_id": tokens.get("x_user_id", "")
+        }
+
+    except Exception as error:
+
+        app.logger.warning(
+            "Could not check X status: %s",
+            type(error).__name__
+        )
+
+        return {
+            "configured": True,
+            "connected": False,
+            "error": type(error).__name__
+        }
+
+
+# ==========================================
+# X CALLBACK
+# ==========================================
+
+@app.route("/x/callback", methods=["GET"])
+def x_callback():
+
+    if not X_CONFIGURED:
+
+        return (
+            "تنظیمات اتصال X کامل نیست. "
+            "لطفاً تنظیمات سرور را بررسی کنید.",
+            503
+        )
+
+    error = request.args.get("error")
+
+    if error:
+
+        return (
+            "اتصال حساب X لغو شد یا با خطا مواجه شد. "
+            "به ربات برگرد و دوباره دستور /xconnect را اجرا کن.",
+            400
+        )
+
+    code = request.args.get("code", "")
+    state = request.args.get("state", "")
+
+    if not code or not state:
+
+        return (
+            "اطلاعات بازگشتی از X کامل نیست.",
+            400
+        )
+
+    if len(code) > 4096 or len(state) > 256:
+
+        return (
+            "درخواست نامعتبر است.",
+            400
+        )
+
+    try:
+
+        saved_state = x_get_oauth_state(state)
+
+        if not saved_state:
+
+            return (
+                "درخواست اتصال معتبر نیست یا منقضی شده است. "
+                "به ربات برگرد و /xconnect را دوباره اجرا کن.",
+                400
+            )
+
+        x_delete_oauth_state(state)
+
+        expiry = datetime.fromisoformat(
+            saved_state["expires_at"].replace("Z", "+00:00")
+        )
+
+        if expiry <= datetime.now(timezone.utc):
+
+            return (
+                "مهلت اتصال تمام شده است. "
+                "دوباره /xconnect را اجرا کن.",
+                400
+            )
+
+        token_data = x_exchange_code(
+            code,
+            saved_state["code_verifier"]
+        )
+
+        if not token_data.get("access_token"):
+
+            raise RuntimeError(
+                "X did not return an access token"
+            )
+
+        user_data = x_get_user(
+            token_data["access_token"]
+        )
+
+        x_save_tokens(
+            token_data,
+            user_data
+        )
+
+        username = (
+            user_data.get("data") or {}
+        ).get("username", "")
+
+        return (
+            "<html><meta charset='utf-8'>"
+            "<body style='font-family:sans-serif;"
+            "text-align:center;padding:40px;direction:rtl'>"
+            "<h2>✅ حساب X با موفقیت متصل شد</h2>"
+            "<p>نام کاربری: @"
+            + str(username)
+            + "</p>"
+            "<p>اکنون می‌توانی به ربات برگردی و دستور "
+            "<b>/xstatus</b> را اجرا کنی.</p>"
+            "</body></html>"
+        )
+
+    except Exception as error:
+
+        app.logger.exception(
+            "X OAuth callback failed"
+        )
+
+        return (
+            "اتصال حساب X ناموفق بود. "
+            "لطفاً به ربات برگرد و دوباره تلاش کن. "
+            "نوع خطا: "
+            + type(error).__name__,
+            500
+        )
 
 
 # ==========================================
@@ -898,6 +1399,9 @@ def help_text(platform):
 /remember متن - ذخیره در حافظه مشترک پروژه
 /memories - نمایش حافظه‌های ذخیره‌شده
 
+/xconnect - اتصال حساب X
+/xstatus - بررسی وضعیت اتصال X
+
 /master - Master AI
 /business - Business AI
 /trading - Trading AI
@@ -970,6 +1474,85 @@ def process_message(message, send, typing, platform):
     if command in ("/start", "/help"):
 
         send(chat_id, help_text(platform))
+        return
+
+    # X CONNECT COMMAND
+
+    if command == "/xconnect":
+
+        if not X_CONFIGURED:
+
+            send(
+                chat_id,
+                "⚠️ تنظیمات X یا Supabase کامل نیست.\n"
+                "متغیرهای X_CLIENT_ID و X_CLIENT_SECRET "
+                "و تنظیمات Supabase را بررسی کن."
+            )
+
+            return
+
+        try:
+
+            typing(chat_id)
+
+            authorization_url = x_create_authorization_url()
+
+            send(
+                chat_id,
+                "🔐 برای اتصال حساب X روی لینک زیر بزن:\n\n"
+                + authorization_url
+                + "\n\n"
+                "در صفحه X وارد حساب خودت شو و دسترسی‌ها را تأیید کن.\n"
+                "بعد از اتصال به این ربات برگرد و /xstatus را بفرست."
+            )
+
+        except Exception as error:
+
+            app.logger.exception(
+                "Could not create X authorization URL"
+            )
+
+            send(
+                chat_id,
+                "❌ ساخت لینک اتصال X ناموفق بود.\n"
+                "خطا: " + type(error).__name__
+            )
+
+        return
+
+    # X STATUS COMMAND
+
+    if command == "/xstatus":
+
+        status = x_connection_status()
+
+        if not status.get("configured"):
+
+            send(
+                chat_id,
+                "⚠️ تنظیمات اتصال X کامل نیست."
+            )
+
+        elif status.get("connected"):
+
+            send(
+                chat_id,
+                "✅ حساب X متصل است.\n\n"
+                "نام کاربری: @"
+                + str(status.get("username", ""))
+                + "\nشناسه: "
+                + str(status.get("user_id", ""))
+            )
+
+        else:
+
+            send(
+                chat_id,
+                "🔴 هنوز حساب X متصل نشده است.\n\n"
+                "برای اتصال دستور زیر را بفرست:\n"
+                "/xconnect"
+            )
+
         return
 
     if command == "/agents":
@@ -1492,6 +2075,8 @@ def home():
 @app.route("/health", methods=["GET"])
 def health():
 
+    x_status = x_connection_status()
+
     return jsonify({
         "status": "healthy",
         "project": PROJECT,
@@ -1501,6 +2086,8 @@ def health():
         "telegram_configured": bool(TELEGRAM_BOT_TOKEN),
         "bale_configured": bool(BALE_BOT_TOKEN),
         "supabase_configured": SUPABASE_CONFIGURED,
+        "x_configured": X_CONFIGURED,
+        "x_connected": x_status.get("connected", False),
         "time": datetime.now(timezone.utc).isoformat()
     })
 
