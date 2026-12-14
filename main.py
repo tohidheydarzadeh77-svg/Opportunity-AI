@@ -47,6 +47,7 @@ def supabase_request(method, table, params=None, payload=None):
     url = f"{SUPABASE_URL}/rest/v1/{table}{query}"
     headers = {
         "apikey": SUPABASE_SECRET_KEY,
+        "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
         "Content-Type": "application/json",
         "Accept": "application/json"
     }
