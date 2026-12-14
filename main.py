@@ -3,6 +3,9 @@ import json
 import logging
 import time
 import re
+import hashlib
+import urllib.request
+import urllib.error
 
 from datetime import datetime, timezone
 
@@ -24,6 +27,21 @@ AI_PROVIDER = "Groq"
 
 MAX_MESSAGE_LENGTH = 6000
 MAX_ORCHESTRATED_AGENTS = 2
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+
+TELEGRAM_PUBLIC_URL = os.environ.get(
+    "RENDER_EXTERNAL_URL",
+    "https://opportunity-ai-tfgr.onrender.com"
+).rstrip("/")
+
+TELEGRAM_WEBHOOK_SECRET = (
+    hashlib.sha256(
+        (TELEGRAM_BOT_TOKEN + ":opportunity-ai-webhook").encode()
+    ).hexdigest()
+    if TELEGRAM_BOT_TOKEN
+    else ""
+)
 
 
 # ==========================================
@@ -428,8 +446,6 @@ def run_orchestrator(message):
 
     results = {}
 
-    # STEP 1: SPECIALIST AGENTS
-
     for agent in selected_agents:
 
         try:
@@ -448,9 +464,7 @@ def run_orchestrator(message):
 
             if not results[agent]:
 
-                results[agent] = (
-                    "پاسخ متنی دریافت نشد."
-                )
+                results[agent] = "پاسخ متنی دریافت نشد."
 
         except Exception as error:
 
@@ -463,8 +477,6 @@ def run_orchestrator(message):
                 "خطا در دریافت پاسخ: "
                 + type(error).__name__
             )
-
-    # STEP 2: MASTER SYNTHESIS
 
     synthesis_prompt = f"""
 You are the Master AI of Opportunity AI.
@@ -516,9 +528,7 @@ Rules:
 
         if not final_answer:
 
-            raise ValueError(
-                "Empty Master response"
-            )
+            raise ValueError("Empty Master response")
 
     except Exception as error:
 
@@ -553,6 +563,418 @@ Rules:
 
 
 # ==========================================
+# TELEGRAM API
+# ==========================================
+
+def telegram_api(method, payload):
+
+    if not TELEGRAM_BOT_TOKEN:
+
+        raise RuntimeError("Telegram token is missing")
+
+    url = (
+        "https://api.telegram.org/bot"
+        + TELEGRAM_BOT_TOKEN
+        + "/"
+        + method
+    )
+
+    data = json.dumps(payload).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+
+    with urllib.request.urlopen(req, timeout=20) as response:
+
+        return json.loads(
+            response.read().decode("utf-8")
+        )
+
+
+def telegram_send_message(chat_id, text):
+
+    if not text:
+
+        text = "پاسخی دریافت نشد."
+
+    # Telegram message limit is 4096 characters.
+    # We use 3900 to leave a safe margin.
+
+    chunks = [
+        text[i:i + 3900]
+        for i in range(0, len(text), 3900)
+    ]
+
+    for chunk in chunks:
+
+        telegram_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": chunk
+            }
+        )
+
+
+def telegram_typing(chat_id):
+
+    try:
+
+        telegram_api(
+            "sendChatAction",
+            {
+                "chat_id": chat_id,
+                "action": "typing"
+            }
+        )
+
+    except Exception:
+
+        app.logger.warning(
+            "Telegram typing indicator failed"
+        )
+
+
+# ==========================================
+# TELEGRAM COMMANDS
+# ==========================================
+
+TELEGRAM_COMMANDS = {
+
+    "/master": "Master AI",
+    "/business": "Business AI",
+    "/trading": "Trading AI",
+    "/news": "News AI",
+    "/twitter": "Twitter AI",
+    "/marketing": "Marketing AI",
+    "/affiliate": "Affiliate AI",
+    "/developer": "Developer AI"
+
+}
+
+
+def telegram_help_text():
+
+    return """
+🤖 به Opportunity AI خوش آمدی!
+
+دستورات ربات:
+
+/start - شروع ربات
+/help - راهنمای ربات
+/agents - نمایش ایجنت‌ها
+/team - همکاری تیمی ایجنت‌ها
+
+/master - Master AI
+/business - Business AI
+/trading - Trading AI
+/news - News AI
+/twitter - Twitter AI
+/marketing - Marketing AI
+/affiliate - Affiliate AI
+/developer - Developer AI
+
+نمونه:
+
+/trading تحلیل وضعیت طلا را انجام بده
+
+/team برای جذب اولین مشتری برنامه بده
+
+همچنین می‌توانی پیام عادی بفرستی تا Master AI پاسخ بدهد.
+
+Opportunity AI
+"""
+
+
+def process_telegram_message(message):
+
+    chat = message.get("chat", {})
+
+    chat_id = chat.get("id")
+
+    text = message.get("text", "")
+
+    if not chat_id or not isinstance(text, str):
+
+        return
+
+    text = text.strip()
+
+    if not text:
+
+        return
+
+    if len(text) > MAX_MESSAGE_LENGTH:
+
+        telegram_send_message(
+            chat_id,
+            "پیام شما بیش از حد طولانی است. لطفاً پیام کوتاه‌تری ارسال کنید."
+        )
+
+        return
+
+    parts = text.split(maxsplit=1)
+
+    command = parts[0].split("@")[0].lower()
+
+    user_message = parts[1].strip() if len(parts) > 1 else ""
+
+    if command in ["/start", "/help"]:
+
+        telegram_send_message(
+            chat_id,
+            telegram_help_text()
+        )
+
+        return
+
+    if command == "/agents":
+
+        agents_text = (
+            "🤖 ایجنت‌های فعال Opportunity AI:\n\n"
+            + "\n".join(
+                "• " + agent
+                for agent in AGENTS.keys()
+            )
+        )
+
+        telegram_send_message(
+            chat_id,
+            agents_text
+        )
+
+        return
+
+    if command == "/team":
+
+        if not user_message:
+
+            telegram_send_message(
+                chat_id,
+                "لطفاً بعد از دستور /team درخواستت را بنویس.\n\n"
+                "مثال:\n/team برای جذب مشتری برنامه بده"
+            )
+
+            return
+
+        telegram_typing(chat_id)
+
+        result = run_orchestrator(user_message)
+
+        output = "📊 گزارش همکاری تیمی Opportunity AI\n\n"
+
+        for agent, answer in result["agent_responses"].items():
+
+            output += (
+                "👤 "
+                + agent
+                + "\n"
+                + answer
+                + "\n\n"
+            )
+
+        output += (
+            "🧠 گزارش نهایی Master AI\n\n"
+            + result["final_answer"]
+        )
+
+        telegram_send_message(
+            chat_id,
+            output
+        )
+
+        return
+
+    if command in TELEGRAM_COMMANDS:
+
+        agent = TELEGRAM_COMMANDS[command]
+
+        if not user_message:
+
+            telegram_send_message(
+                chat_id,
+                "لطفاً بعد از دستور، درخواستت را بنویس.\n\n"
+                "مثال:\n"
+                + command
+                + " سلام، خودت را معرفی کن."
+            )
+
+            return
+
+        telegram_typing(chat_id)
+
+        client = get_client()
+
+        answer = call_agent(
+            client,
+            agent,
+            user_message,
+            max_tokens=700
+        )
+
+        telegram_send_message(
+            chat_id,
+            "🤖 "
+            + agent
+            + "\n\n"
+            + answer
+        )
+
+        return
+
+    # Normal messages go to Master AI.
+
+    telegram_typing(chat_id)
+
+    client = get_client()
+
+    answer = call_agent(
+        client,
+        "Master AI",
+        text,
+        max_tokens=700
+    )
+
+    telegram_send_message(
+        chat_id,
+        "🧠 Master AI\n\n"
+        + answer
+    )
+
+
+# ==========================================
+# TELEGRAM WEBHOOK
+# ==========================================
+
+@app.route(
+    "/telegram/webhook",
+    methods=["POST"]
+)
+def telegram_webhook():
+
+    if not TELEGRAM_BOT_TOKEN:
+
+        return jsonify({
+            "error": "Telegram is not configured"
+        }), 503
+
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token",
+        ""
+    )
+
+    if not received_secret or received_secret != TELEGRAM_WEBHOOK_SECRET:
+
+        return jsonify({
+            "error": "Unauthorized"
+        }), 403
+
+    update = request.get_json(silent=True)
+
+    if not isinstance(update, dict):
+
+        return jsonify({
+            "ok": True
+        }), 200
+
+    message = update.get("message")
+
+    if not isinstance(message, dict):
+
+        return jsonify({
+            "ok": True
+        }), 200
+
+    try:
+
+        process_telegram_message(message)
+
+    except Exception as error:
+
+        app.logger.exception(
+            "Telegram message processing failed"
+        )
+
+        chat_id = message.get("chat", {}).get("id")
+
+        if chat_id:
+
+            try:
+
+                telegram_send_message(
+                    chat_id,
+                    "⚠️ در پردازش درخواست خطایی رخ داد. لطفاً کمی بعد دوباره تلاش کن.\n\n"
+                    + type(error).__name__
+                )
+
+            except Exception:
+
+                app.logger.exception(
+                    "Telegram error message could not be sent"
+                )
+
+    return jsonify({
+        "ok": True
+    }), 200
+
+
+# ==========================================
+# REGISTER TELEGRAM WEBHOOK
+# ==========================================
+
+def register_telegram_webhook():
+
+    if not TELEGRAM_BOT_TOKEN:
+
+        app.logger.warning(
+            "Telegram token not configured. Webhook registration skipped."
+        )
+
+        return
+
+    webhook_url = (
+        TELEGRAM_PUBLIC_URL
+        + "/telegram/webhook"
+    )
+
+    try:
+
+        result = telegram_api(
+            "setWebhook",
+            {
+                "url": webhook_url,
+                "secret_token": TELEGRAM_WEBHOOK_SECRET,
+                "allowed_updates": ["message"]
+            }
+        )
+
+        if result.get("ok"):
+
+            app.logger.info(
+                "Telegram webhook registered successfully."
+            )
+
+        else:
+
+            app.logger.error(
+                "Telegram webhook registration failed."
+            )
+
+    except Exception as error:
+
+        app.logger.error(
+            "Telegram webhook registration error: %s",
+            type(error).__name__
+        )
+
+
+# ==========================================
 # HOME
 # ==========================================
 
@@ -578,6 +1000,10 @@ def health():
         "ai_provider": AI_PROVIDER,
 
         "model": MODEL,
+
+        "telegram_configured": bool(
+            TELEGRAM_BOT_TOKEN
+        ),
 
         "time": datetime.now(
             timezone.utc
@@ -774,6 +1200,9 @@ def orchestrate():
 # START SERVER
 # ==========================================
 
+register_telegram_webhook()
+
+
 if __name__ == "__main__":
 
     app.run(
@@ -784,4 +1213,4 @@ if __name__ == "__main__":
             os.environ.get("PORT", 10000)
         )
 
-        )
+)
