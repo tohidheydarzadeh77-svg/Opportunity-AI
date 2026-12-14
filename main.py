@@ -556,7 +556,7 @@ def x_get_pending_post(platform, chat_id):
 
 def x_update_pending_post(post_id, status):
 
-    if status not in ("published", "cancelled"):
+    if status not in ("pending", "publishing", "published", "cancelled"):
         raise ValueError("Invalid pending post status")
 
     supabase_request(
