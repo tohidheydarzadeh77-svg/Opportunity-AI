@@ -6,13 +6,23 @@ import re
 import hashlib
 import urllib.request
 import urllib.parse
+
 from urllib.error import HTTPError
 from datetime import datetime, timezone
+from functools import wraps
 
 from flask import Flask, jsonify, request, render_template
 from openai import OpenAI
 
+
+# ==========================================
+# APPLICATION
+# ==========================================
+
 app = Flask(__name__)
+
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
 logging.basicConfig(level=logging.INFO)
 
 PROJECT = "Opportunity AI"
@@ -21,6 +31,50 @@ AI_PROVIDER = "Groq"
 
 MAX_MESSAGE_LENGTH = 6000
 MAX_ORCHESTRATED_AGENTS = 2
+
+
+# ==========================================
+# SECURITY CONFIGURATION
+# ==========================================
+
+PRIVATE_MODE = (
+    os.environ.get("PRIVATE_MODE", "true").strip().lower()
+    in ("true", "1", "yes", "on")
+)
+
+OWNER_TELEGRAM_ID = os.environ.get(
+    "OWNER_TELEGRAM_ID", ""
+).strip()
+
+OWNER_BALE_ID = os.environ.get(
+    "OWNER_BALE_ID", ""
+).strip()
+
+
+def private_api_blocked():
+    return PRIVATE_MODE
+
+
+def require_public_access(view):
+
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+
+        if private_api_blocked():
+
+            return jsonify({
+                "error": "Private mode is enabled",
+                "message": "This service is currently private."
+            }), 403
+
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+# ==========================================
+# ENVIRONMENT VARIABLES
+# ==========================================
 
 TELEGRAM_BOT_TOKEN = os.environ.get(
     "TELEGRAM_BOT_TOKEN", ""
@@ -47,16 +101,27 @@ PUBLIC_URL = os.environ.get(
     "https://opportunity-ai-tfgr.onrender.com"
 ).rstrip("/")
 
+
+# ==========================================
+# WEBHOOK SECRETS
+# ==========================================
+
 TELEGRAM_WEBHOOK_SECRET = (
     hashlib.sha256(
-        (TELEGRAM_BOT_TOKEN + ":opportunity-ai-webhook").encode()
+        (
+            TELEGRAM_BOT_TOKEN
+            + ":opportunity-ai-webhook"
+        ).encode()
     ).hexdigest()
     if TELEGRAM_BOT_TOKEN else ""
 )
 
 BALE_WEBHOOK_PATH = (
     hashlib.sha256(
-        (BALE_BOT_TOKEN + ":opportunity-ai-bale-webhook").encode()
+        (
+            BALE_BOT_TOKEN
+            + ":opportunity-ai-bale-webhook"
+        ).encode()
     ).hexdigest()[:40]
     if BALE_BOT_TOKEN else ""
 )
@@ -67,67 +132,85 @@ BALE_WEBHOOK_PATH = (
 # ==========================================
 
 AGENTS = {
+
     "Master AI": """
 You are the CEO and strategic manager of Opportunity AI.
+
 Coordinate the team, analyze opportunities, create practical strategies,
 compare responses, identify risks, prioritize free solutions,
 never invent facts, never guarantee financial results,
 and never publish or spend money without approval.
+
 Reply in Persian when appropriate.
 """,
 
     "Business AI": """
 You are a professional business strategist.
+
 Analyze business opportunities, revenue models, customer acquisition,
 costs, risks, competition and growth.
+
 Prioritize free and low-cost methods.
 Never guarantee revenue.
 """,
 
     "Trading AI": """
 You are a professional financial market analyst.
+
 Analyze gold/XAUUSD, Forex, crypto, technical and fundamental analysis,
 market structure and risk management.
+
 Explain bullish and bearish scenarios.
 Never guarantee profits or execute trades.
 """,
 
     "News AI": """
 You are an international news and economic analyst.
+
 Analyze international news, economic developments,
 financial-market implications and geopolitical risks.
+
 Never invent news or claim to have searched the internet if no search occurred.
 """,
 
     "Twitter AI": """
 You are an expert in X/Twitter and social media.
+
 Create engaging posts, content strategies,
 audience-growth and engagement suggestions.
+
 Never publish without approval.
 """,
 
     "Marketing AI": """
 You are a professional marketing strategist.
+
 Analyze marketing opportunities, advertising, target audiences,
 customer acquisition and conversion.
+
 Prioritize free methods.
 Never invent campaign results.
 """,
 
     "Affiliate AI": """
 You are an affiliate marketing specialist.
+
 Analyze affiliate opportunities, commission structures,
 referral strategies, product partnerships and promotion.
+
 Never invent commission rates.
 """,
 
     "Developer AI": """
 You are a senior software developer.
+
 Review Python/Flask code, find bugs,
 improve architecture and suggest reliable low-cost infrastructure.
+
 Explain clearly.
 Never claim code was tested or deployed unless it was.
 """
+
 }
 
 
@@ -149,6 +232,7 @@ def supabase_request(method, table, params=None, payload=None):
 
     headers = {
         "apikey": SUPABASE_SECRET_KEY,
+        "Authorization": "Bearer " + SUPABASE_SECRET_KEY,
         "Content-Type": "application/json",
         "Accept": "application/json"
     }
@@ -440,11 +524,16 @@ def call_agent(
         + """
 
 Rules:
-- Respond in the user's language.
-- Be concise.
-- Never invent facts or claim external actions.
-- Never execute financial transactions.
-- Never publish without approval.
+
+Respond in the user's language.
+
+Be concise.
+
+Never invent facts or claim external actions.
+
+Never execute financial transactions.
+
+Never publish without approval.
 """
     )
 
@@ -544,6 +633,7 @@ def select_agents(message):
             "بیزینس", "مشتری", "business",
             "revenue", "startup"
         ]
+
     }
 
     selected = [
@@ -598,6 +688,7 @@ def run_orchestrator(message, platform=None, chat_id=None):
             )
 
     prompt = f"""
+
 You are the Master AI of Opportunity AI.
 
 User request:
@@ -610,11 +701,16 @@ Agent responses:
 {json.dumps(results, ensure_ascii=False)}
 
 Prepare a concise useful Persian report with:
-- Main findings
-- Agreements and disagreements
-- Risks
-- Practical recommendation
-- Missing information
+
+Main findings
+
+Agreements and disagreements
+
+Risks
+
+Practical recommendation
+
+Missing information
 
 Do not invent facts.
 Do not guarantee financial results.
@@ -659,6 +755,51 @@ Explicitly identify failed agents.
         "final_answer": final,
         "status": "success"
     }
+
+
+# ==========================================
+# OWNER ACCESS CONTROL
+# ==========================================
+
+def is_authorized_message(message, platform):
+
+    if not PRIVATE_MODE:
+        return True
+
+    sender = message.get("from") or {}
+    sender_id = sender.get("id")
+
+    chat = message.get("chat") or {}
+    chat_type = chat.get("type")
+
+    if platform == "telegram":
+        allowed_id = OWNER_TELEGRAM_ID
+
+    elif platform == "bale":
+        allowed_id = OWNER_BALE_ID
+
+    else:
+        allowed_id = ""
+
+    if not allowed_id:
+
+        app.logger.warning(
+            "Private mode: owner ID not configured for %s",
+            platform
+        )
+
+        return False
+
+    if sender_id is None:
+        return False
+
+    if str(sender_id) != allowed_id:
+        return False
+
+    if chat_type and chat_type != "private":
+        return False
+
+    return True
 
 
 # ==========================================
@@ -735,6 +876,7 @@ TELEGRAM_COMMANDS = {
     "/marketing": "Marketing AI",
     "/affiliate": "Affiliate AI",
     "/developer": "Developer AI"
+
 }
 
 
@@ -786,6 +928,20 @@ def process_message(message, send, typing, platform):
     incoming = message.get("text", "")
 
     if chat_id is None or not isinstance(incoming, str):
+        return
+
+    # SECURITY CHECK
+
+    if not is_authorized_message(message, platform):
+
+        sender = message.get("from") or {}
+
+        app.logger.warning(
+            "Unauthorized message blocked: platform=%s sender_id=%s",
+            platform,
+            sender.get("id")
+        )
+
         return
 
     incoming = incoming.strip()
@@ -1115,6 +1271,10 @@ def process_bale_update(update):
         )
 
 
+# ==========================================
+# BALE WEBHOOK
+# ==========================================
+
 @app.route(
     "/bale/webhook/<secret_path>",
     methods=["POST"]
@@ -1141,7 +1301,7 @@ def bale_webhook(secret_path):
 
             process_bale_update(update)
 
-        except Exception as error:
+        except Exception:
 
             app.logger.exception(
                 "Bale message processing failed"
@@ -1159,9 +1319,7 @@ def bale_webhook(secret_path):
 
                     bale_send_message(
                         chat_id,
-                        "⚠️ در پردازش درخواست خطایی رخ داد. "
-                        "لطفاً دوباره تلاش کن. خطا: "
-                        + type(error).__name__
+                        "⚠️ در پردازش درخواست خطایی رخ داد. لطفاً دوباره تلاش کن."
                     )
 
                 except Exception:
@@ -1259,7 +1417,7 @@ def telegram_webhook():
             "telegram"
         )
 
-    except Exception as error:
+    except Exception:
 
         app.logger.exception(
             "Telegram message processing failed"
@@ -1275,9 +1433,7 @@ def telegram_webhook():
 
                 telegram_send_message(
                     chat_id,
-                    "⚠️ خطا در پردازش درخواست. "
-                    "لطفاً دوباره تلاش کن. "
-                    + type(error).__name__
+                    "⚠️ خطا در پردازش درخواست. لطفاً دوباره تلاش کن."
                 )
 
             except Exception:
@@ -1324,7 +1480,7 @@ def register_telegram_webhook():
 
 
 # ==========================================
-# WEB APP ROUTES
+# WEB APP
 # ==========================================
 
 @app.route("/", methods=["GET"])
@@ -1341,6 +1497,7 @@ def health():
         "project": PROJECT,
         "ai_provider": AI_PROVIDER,
         "model": MODEL,
+        "private_mode": PRIVATE_MODE,
         "telegram_configured": bool(TELEGRAM_BOT_TOKEN),
         "bale_configured": bool(BALE_BOT_TOKEN),
         "supabase_configured": SUPABASE_CONFIGURED,
@@ -1354,6 +1511,12 @@ def health():
 
 @app.route("/memory/health", methods=["GET"])
 def memory_health():
+
+    if PRIVATE_MODE:
+
+        return jsonify({
+            "error": "Private mode is enabled"
+        }), 403
 
     if not SUPABASE_CONFIGURED:
 
@@ -1378,26 +1541,6 @@ def memory_health():
             "connected": True,
             "shared_memory_table": "available"
         })
-
-    except HTTPError as error:
-
-        details = error.read().decode(
-            "utf-8",
-            errors="replace"
-        )
-
-        app.logger.error(
-            "Supabase HTTP error: status=%s details=%s",
-            error.code,
-            details[:1000]
-        )
-
-        return jsonify({
-            "configured": True,
-            "connected": False,
-            "http_status": error.code,
-            "error_details": details[:500]
-        }), 503
 
     except Exception as error:
 
@@ -1434,6 +1577,12 @@ def agents():
 @app.route("/project", methods=["GET"])
 def project():
 
+    if PRIVATE_MODE:
+
+        return jsonify({
+            "error": "Private mode is enabled"
+        }), 403
+
     return jsonify({
         "project": PROJECT,
         "ai_provider": AI_PROVIDER,
@@ -1449,6 +1598,7 @@ def project():
 # ==========================================
 
 @app.route("/chat", methods=["POST"])
+@require_public_access
 def chat():
 
     data = request.get_json(silent=True)
@@ -1517,6 +1667,7 @@ def chat():
 # ==========================================
 
 @app.route("/orchestrate", methods=["POST"])
+@require_public_access
 def orchestrate():
 
     data = request.get_json(silent=True)
@@ -1578,4 +1729,4 @@ if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 10000))
-)
+    )
