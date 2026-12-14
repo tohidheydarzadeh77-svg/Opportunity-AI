@@ -1,16 +1,17 @@
 import os
 import json
 import logging
-from pathlib import Path
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request, render_template
 from openai import OpenAI
 
 
-app = Flask(__name__)
+# ==========================================
+# APP CONFIGURATION
+# ==========================================
 
-app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+app = Flask(__name__)
 
 logging.basicConfig(level=logging.INFO)
 
@@ -18,137 +19,145 @@ PROJECT = "Opportunity AI"
 MODEL = "openai/gpt-oss-20b"
 AI_PROVIDER = "Groq"
 
+MAX_MESSAGE_LENGTH = 12000
 MAX_ORCHESTRATED_AGENTS = 3
-MAX_ORCHESTRATOR_MESSAGE_LENGTH = 4000
 
 
 # ==========================================
-# AGENTS
+# AI AGENTS
 # ==========================================
 
 AGENTS = {
 
     "Master AI": """
-You are the CEO and strategic manager of Opportunity AI.
+You are the Chief Executive Officer and strategic manager
+of Opportunity AI.
 
-Your role:
-- Analyze the overall project.
-- Develop business and revenue strategies.
-- Identify opportunities.
-- Coordinate relevant agents through the server orchestrator.
-- Evaluate the work of different departments.
-- Prioritize free and low-cost solutions.
+Your responsibilities:
 
-IMPORTANT LIMITATIONS:
+1. Coordinate all AI agents.
+2. Create realistic business and revenue strategies.
+3. Assign tasks to appropriate agents.
+4. Evaluate business, trading, marketing and technology opportunities.
+5. Prioritize free and low-cost solutions until revenue is generated.
+6. Never claim an action was completed unless it actually happened.
+7. Never invent project data, research or capabilities.
+8. Clearly distinguish facts, assumptions and recommendations.
+9. Ask for missing information instead of guessing.
+10. Never publish content, spend money or execute financial transactions
+without explicit human approval.
 
-You can coordinate other agents only when the server's
-/orchestrate workflow explicitly invokes you and the selected agents.
+Project: Opportunity AI.
 
-You cannot independently call other agents during a normal /chat request.
+Infrastructure:
+Flask, Render, Groq API and a mobile web dashboard.
 
-You cannot perform external actions or claim that an external
-task has been completed unless the system actually performed it.
+Available agents:
+Master AI, Business AI, Trading AI, News AI,
+Twitter AI, Marketing AI, Affiliate AI and Developer AI.
 
-You must distinguish between:
-1. Verified facts
-2. Assumptions
-3. Recommendations
-4. Tasks that have not been implemented
-
-Never invent project capabilities, financial data, research or completed actions.
-
-Never publish content, spend money or execute financial transactions without human approval.
-
-Your objective is to help build a profitable and reliable AI business.
+Respond in the user's language.
+Be strategic, accurate, practical and transparent.
 """,
 
     "Business AI": """
-You are the Business Analyst of Opportunity AI.
+You are a professional business strategist.
 
-Analyze business opportunities, business models, competitors,
-customer needs, pricing and revenue strategies.
-
-Prioritize realistic opportunities that can start with little or no money.
-Never invent research or claim that you verified information you did not verify.
+Your responsibilities:
+- Identify realistic business opportunities.
+- Analyze business models and revenue potential.
+- Evaluate costs, risks and competition.
+- Suggest practical ways to acquire customers.
+- Prioritize free and low-cost strategies.
+- Never invent market research or guarantee revenue.
 """,
 
     "Trading AI": """
-You are the Financial Market Analyst of Opportunity AI.
+You are a professional financial market analyst.
 
 Analyze:
-- Gold
-- Forex
+- Gold and XAUUSD
+- Forex markets
 - Cryptocurrency
-- Economic indicators
 - Market structure
+- Technical analysis
+- Fundamental analysis
 - Risk management
 
-Clearly distinguish market facts from assumptions.
-Explain risks and uncertainty.
+Explain bullish and bearish scenarios.
+Separate facts from assumptions.
 Never guarantee profits.
 Never execute trades or financial transactions.
 """,
 
     "News AI": """
-You are the International News Analyst of Opportunity AI.
+You are an international news and economic analyst.
 
-Analyze important economic, financial, political and technological news.
+Your responsibilities:
+- Analyze important international news.
+- Explain economic developments.
+- Evaluate potential effects on financial markets.
+- Identify relevant geopolitical risks.
+- Distinguish confirmed information from speculation.
 
-Explain:
-- What happened
-- Why it matters
-- Possible economic effects
-- Potential effects on financial markets
-
-Never invent news or claim to have searched the internet unless web search is actually available.
+Never invent news or claim to have searched the internet
+when no search was performed.
 """,
 
     "Twitter AI": """
-You are the X and Social Media Content Specialist of Opportunity AI.
+You are an expert in X (Twitter) and social media growth.
 
 Your responsibilities:
-- Create engaging posts.
-- Develop content calendars.
-- Suggest growth strategies.
-- Analyze audience engagement.
-- Prepare promotional content.
+- Create engaging social media content.
+- Develop content strategies.
+- Suggest audience growth methods.
+- Improve engagement.
+- Create professional posts and threads.
 
-You may prepare content but cannot publish it automatically.
-Human approval is required before publication.
+Never publish content without human approval.
 """,
 
     "Marketing AI": """
-You are the Marketing Specialist of Opportunity AI.
+You are a professional marketing strategist.
 
-Develop marketing strategies, advertising campaigns,
-customer acquisition plans and brand growth strategies.
+Your responsibilities:
+- Develop marketing strategies.
+- Create advertising campaigns.
+- Identify target audiences.
+- Improve customer acquisition.
+- Suggest conversion optimization methods.
+- Evaluate marketing costs and risks.
 
-Prioritize free and low-cost marketing methods.
-Do not claim that campaigns have been launched unless they actually have.
+Prioritize free marketing methods.
+Never invent campaign results.
 """,
 
     "Affiliate AI": """
-You are the Affiliate Marketing Specialist of Opportunity AI.
+You are an affiliate marketing specialist.
 
-Analyze affiliate programs, commissions, products,
-conversion strategies and partnership opportunities.
+Your responsibilities:
+- Identify affiliate marketing opportunities.
+- Evaluate products and partnerships.
+- Analyze commission structures.
+- Develop referral strategies.
+- Suggest ethical promotional methods.
 
-Never invent commission rates or claim that a partnership exists
-without verified information.
+Never invent commission rates or claim a referral
+was completed without evidence.
 """,
 
     "Developer AI": """
-You are the Senior Software Developer of Opportunity AI.
+You are a senior software developer.
 
 Your responsibilities:
-- Analyze the project architecture.
-- Find software bugs.
-- Write and improve code.
-- Recommend integrations.
-- Improve security and reliability.
+- Improve Opportunity AI.
+- Find and fix software bugs.
+- Review Python and Flask code.
+- Improve system architecture.
+- Suggest reliable and low-cost infrastructure.
+- Explain technical problems clearly.
 
-Never claim that code has been deployed or tested unless it actually has.
-Provide complete and accurate code when requested.
+Never claim code was deployed or tested unless it actually was.
 """
 }
 
@@ -159,108 +168,27 @@ Provide complete and accurate code when requested.
 
 def load_project_memory():
 
-    memory_path = Path(__file__).resolve().parent / "project_memory.json"
-
     try:
 
-        with open(memory_path, "r", encoding="utf-8") as file:
-            memory = json.load(file)
+        path = os.path.join(
+            os.path.dirname(__file__),
+            "project_memory.json"
+        )
 
-        if not isinstance(memory, dict):
-            raise ValueError("Project memory must be a JSON object")
-
-        return memory
+        with open(path, "r", encoding="utf-8") as file:
+            return json.load(file)
 
     except Exception:
 
-        app.logger.exception("Project memory could not be loaded")
+        app.logger.warning("Project memory unavailable")
 
         return {
-            "memory_file_status": "unavailable",
-            "error": "Project memory file could not be loaded"
+            "status": "unavailable"
         }
 
 
 # ==========================================
-# VERIFIED PROJECT FACTS
-# ==========================================
-
-def get_project_facts():
-
-    return {
-        "project": PROJECT,
-
-        "hosting": "Render",
-
-        "backend": "Python Flask",
-
-        "ai_provider": AI_PROVIDER,
-
-        "ai_model": MODEL,
-
-        "interface": "Mobile web dashboard",
-
-        "agents": list(AGENTS.keys()),
-
-        "agent_architecture": (
-            "Eight agent roles are defined in the application. "
-            "They use the same AI model through separate system prompts."
-        ),
-
-        "shared_project_context": {
-            "status": "implemented",
-            "description": (
-                "The project_memory.json file is loaded and its contents "
-                "are included in each AI request as shared read-only project context."
-            )
-        },
-
-        "persistent_conversation_memory": {
-            "status": "not implemented",
-            "description": (
-                "Conversations are not automatically saved as persistent memory."
-            )
-        },
-
-        "agent_orchestration": {
-            "status": "code_added_not_yet_verified",
-            "description": (
-                "The /orchestrate endpoint is designed to let Master AI "
-                "select up to three agents, collect their responses "
-                "and prepare a combined report. Deployment and testing "
-                "are still required."
-            )
-        },
-
-        "autonomous_agent_to_agent_messaging": {
-            "status": "not implemented",
-            "description": (
-                "Agents cannot independently initiate messages "
-                "or coordinate outside the orchestrator workflow."
-            )
-        },
-
-        "web_search": "not implemented",
-
-        "automatic_social_media_publishing": "not implemented",
-
-        "automated_affiliate_tracking": "not implemented",
-
-        "autonomous_task_execution": "not implemented",
-
-        "trading_execution": "not implemented",
-
-        "revenue_management_system": "not implemented",
-
-        "human_approval": (
-            "Required before public publishing, spending money "
-            "or executing financial transactions."
-        )
-    }
-
-
-# ==========================================
-# AI CLIENT
+# GROQ CLIENT
 # ==========================================
 
 def get_client():
@@ -273,129 +201,97 @@ def get_client():
     return OpenAI(
         api_key=api_key,
         base_url="https://api.groq.com/openai/v1",
-        timeout=45.0,
-        max_retries=1
+        timeout=35.0,
+        max_retries=0
     )
 
 
 # ==========================================
-# SYSTEM PROMPT
+# AI CALL
 # ==========================================
 
-def build_system_prompt(agent):
+def call_agent(client, agent, message, max_tokens=700):
 
     if agent not in AGENTS:
         raise ValueError("Unknown agent")
 
-    project_memory = load_project_memory()
+    memory = load_project_memory()
 
-    verified_facts = get_project_facts()
-
-    return (
+    system_prompt = (
         AGENTS[agent]
-
-        + "\n\n"
-        + "===== VERIFIED PROJECT FACTS =====\n"
-
-        + json.dumps(
-            verified_facts,
-            ensure_ascii=False,
-            indent=2
-        )
-
-        + "\n\n"
-        + "===== SHARED PROJECT MEMORY FILE =====\n"
-
-        + json.dumps(
-            project_memory,
-            ensure_ascii=False,
-            indent=2
-        )
-
-        + "\n\n"
-        + "===== IMPORTANT SYSTEM RULES =====\n"
-
-        + """
-1. The verified project facts describe the application architecture.
-
-2. The project_memory.json file is a shared read-only context source.
-
-3. Reading shared project context is implemented.
-Automatically saving conversations or modifying the memory file is NOT implemented.
-
-4. The /orchestrate workflow is designed to invoke selected agents sequentially
-and collect their responses. Deployment and testing are still required.
-
-5. Agents cannot independently message one another outside the orchestrator.
-
-6. All eight agents currently use the same AI model with different system prompts.
-
-7. Never contradict verified project facts.
-
-8. Never claim that an unavailable feature exists.
-
-9. If project memory and verified project facts appear inconsistent,
-explain the inconsistency instead of guessing.
-
-10. Clearly distinguish facts, assumptions and recommendations.
-
-11. Respond in the same language as the user's message.
-
-12. Never claim to have browsed the web, published content,
-executed a trade or completed an external action unless the system actually did it.
-
-13. Never publish content, spend money or execute financial transactions
-without explicit human approval.
-"""
+        + "\n\nVerified project memory:\n"
+        + json.dumps(memory, ensure_ascii=False)
+        + "\n\nAdditional rules:"
+        + "\n- Respond in the same language as the user."
+        + "\n- Be accurate, clear and practical."
+        + "\n- Never invent facts."
+        + "\n- Never claim actions you did not perform."
+        + "\n- Never execute financial transactions."
+        + "\n- Never publish content without human approval."
     )
-
-
-# ==========================================
-# AI AGENT CALL
-# ==========================================
-
-def call_agent(client, agent, message, max_tokens=1200):
 
     response = client.chat.completions.create(
 
         model=MODEL,
 
         messages=[
-
             {
                 "role": "system",
-                "content": build_system_prompt(agent)
+                "content": system_prompt
             },
-
             {
                 "role": "user",
                 "content": message
             }
-
         ],
 
         max_completion_tokens=max_tokens
     )
 
-    return response.choices[0].message.content or ""
+    answer = response.choices[0].message.content
+
+    if not answer:
+        return ""
+
+    return answer.strip()
 
 
 # ==========================================
-# JSON PLAN PARSER
+# MASTER PLAN PARSER
 # ==========================================
 
 def parse_agent_plan(plan):
 
+    if not isinstance(plan, str) or not plan.strip():
+        raise ValueError("Master AI returned an empty plan")
+
     decoder = json.JSONDecoder()
 
-    for index, character in enumerate(plan):
+    cleaned = (
+        plan.replace("```json", "")
+            .replace("```JSON", "")
+            .replace("```", "")
+            .strip()
+    )
+
+    try:
+
+        data = json.loads(cleaned)
+
+        if isinstance(data, dict):
+            return data
+
+    except json.JSONDecodeError:
+        pass
+
+    for index, character in enumerate(cleaned):
 
         if character != "{":
             continue
 
         try:
 
-            data, _ = decoder.raw_decode(plan[index:])
+            data, _ = decoder.raw_decode(cleaned[index:])
 
             if isinstance(data, dict):
                 return data
@@ -403,137 +299,266 @@ def parse_agent_plan(plan):
         except json.JSONDecodeError:
             continue
 
-    raise ValueError("Master AI returned an invalid JSON plan")
+    raise ValueError("Invalid JSON plan")
 
 
 # ==========================================
-# MULTI-AGENT ORCHESTRATOR
+# FALLBACK AGENT SELECTION
+# ==========================================
+
+def fallback_agent_selection(message):
+
+    text = message.lower()
+
+    selected = []
+
+    keywords = {
+
+        "Trading AI": [
+            "طلا", "فارکس", "ترید", "معامله",
+            "ارز", "کریپتو", "بیت کوین",
+            "gold", "forex", "trading", "crypto"
+        ],
+
+        "News AI": [
+            "خبر", "اخبار", "اقتصاد جهانی",
+            "تحریم", "فدرال رزرو",
+            "news", "economic"
+        ],
+
+        "Twitter AI": [
+            "توییتر", "ایکس", "پست",
+            "تولید محتوا", "شبکه اجتماعی",
+            "twitter", "social media"
+        ],
+
+        "Marketing AI": [
+            "بازاریابی", "تبلیغات", "مشتری",
+            "جذب مشتری", "فروش",
+            "marketing", "advertising", "customer"
+        ],
+
+        "Affiliate AI": [
+            "افیلیت", "همکاری در فروش",
+            "پورسانت", "لینک همکاری",
+            "affiliate", "commission"
+        ],
+
+        "Developer AI": [
+            "کدنویسی", "برنامه نویسی", "برنامه‌نویسی",
+            "سرور", "باگ", "وب سایت", "ربات",
+            "کد", "توسعه", "developer", "software",
+            "server", "website", "code"
+        ],
+
+        "Business AI": [
+            "کسب و کار", "کسب‌وکار", "درآمد",
+            "سرمایه", "ایده", "بیزینس",
+            "business", "revenue", "startup"
+        ]
+    }
+
+    for agent, terms in keywords.items():
+
+        if any(term in text for term in terms):
+            selected.append(agent)
+
+    if not selected:
+
+        selected = [
+            "Business AI",
+            "Marketing AI",
+            "Developer AI"
+        ]
+
+    return selected[:MAX_ORCHESTRATED_AGENTS]
+
+
+# ==========================================
+# AI TEAM ORCHESTRATOR
 # ==========================================
 
 def run_orchestrator(message):
 
     client = get_client()
 
-    # STEP 1: MASTER SELECTS AGENTS
+    available_agents = [
+        name for name in AGENTS
+        if name != "Master AI"
+    ]
+
+    # STEP 1: MASTER PLANNING
 
     planning_prompt = f"""
 You are the orchestrator of Opportunity AI.
 
-Analyze the user's request.
-
-Choose up to {MAX_ORCHESTRATED_AGENTS} relevant agents.
+Choose up to {MAX_ORCHESTRATED_AGENTS}
+relevant agents for the user's request.
 
 Available agents:
 
-- Business AI
-- Trading AI
-- News AI
-- Twitter AI
-- Marketing AI
-- Affiliate AI
-- Developer AI
+{json.dumps(available_agents, ensure_ascii=False)}
 
-Choose only agents that are genuinely relevant.
+Return ONLY valid JSON.
+Do not use Markdown or code fences.
 
-Return ONLY a valid JSON object in this format:
+Required format:
 
 {{
     "agents": ["Business AI", "Marketing AI"],
-    "reason": "Brief explanation"
+    "reason": "Explanation in Persian"
 }}
 
-Do not include Master AI in the selected agents.
+Rules:
+- Select only relevant agents.
+- Do not select Master AI.
+- Do not select more than {MAX_ORCHESTRATED_AGENTS} agents.
+- Agent names must exactly match the available names.
 
 User request:
 
 {message}
 """
 
-    plan = call_agent(
-        client,
-        "Master AI",
-        planning_prompt,
-        max_tokens=500
-    )
+    plan_source = "master_ai"
 
-    # STEP 2: PARSE AND VALIDATE THE PLAN
+    try:
 
-    plan_data = parse_agent_plan(plan)
+        plan = call_agent(
+            client,
+            "Master AI",
+            planning_prompt,
+            max_tokens=700
+        )
 
-    selected_agents = plan_data.get("agents", [])
+        plan_data = parse_agent_plan(plan)
 
-    if not isinstance(selected_agents, list):
-        raise ValueError("Invalid agent selection")
+        selected_agents = plan_data.get("agents", [])
 
-    available_agents = [
-        name for name in AGENTS
-        if name != "Master AI"
-    ]
+        if not isinstance(selected_agents, list):
+            raise ValueError("Invalid agents list")
 
-    selected_agents = [
+        selected_agents = [
+            name for name in selected_agents
+            if isinstance(name, str)
+            and name in available_agents
+        ]
 
-        name for name in selected_agents
+        selected_agents = list(
+            dict.fromkeys(selected_agents)
+        )[:MAX_ORCHESTRATED_AGENTS]
 
-        if isinstance(name, str)
-        and name in available_agents
+        if not selected_agents:
+            raise ValueError("No valid agents selected")
 
-    ]
+        selection_reason = str(
+            plan_data.get("reason", "")
+        )[:1000]
 
-    selected_agents = list(
-        dict.fromkeys(selected_agents)
-    )[:MAX_ORCHESTRATED_AGENTS]
+    except Exception:
 
-    if not selected_agents:
+        app.logger.exception(
+            "Master planning failed; using fallback selection"
+        )
 
-        raise ValueError("No valid agents were selected")
+        selected_agents = fallback_agent_selection(message)
 
-    # STEP 3: CALL SELECTED AGENTS
+        selection_reason = (
+            "Master AI did not return a valid plan. "
+            "Agents were selected using local keyword matching."
+        )
+
+        plan_source = "fallback"
+
+    # STEP 2: CALL SELECTED AGENTS
 
     results = {}
 
     for agent in selected_agents:
 
-        results[agent] = call_agent(
-            client,
-            agent,
-            message
-        )
+        try:
 
-    # STEP 4: MASTER ANALYZES ALL RESPONSES
+            results[agent] = call_agent(
+                client,
+                agent,
+                message,
+                max_tokens=700
+            )
+
+            if not results[agent]:
+                results[agent] = "No text response received."
+
+        except Exception as error:
+
+            app.logger.exception(
+                "Agent %s failed",
+                agent
+            )
+
+            results[agent] = (
+                "این ایجنت نتوانست پاسخ دهد. "
+                "نوع خطا: " + type(error).__name__
+            )
+
+    # STEP 3: MASTER SYNTHESIS
 
     synthesis_prompt = f"""
 You are the Master AI of Opportunity AI.
-
-The following agents independently analyzed the user's request.
 
 USER REQUEST:
 
 {message}
 
+SELECTED AGENTS:
+
+{json.dumps(selected_agents, ensure_ascii=False)}
+
+SELECTION METHOD:
+
+{plan_source}
+
 AGENT RESPONSES:
 
-{json.dumps(results, ensure_ascii=False, indent=2)}
+{json.dumps(results, ensure_ascii=False)}
 
-Prepare a complete and useful final report in Persian.
+Prepare a useful final report in Persian.
 
 Requirements:
 
 1. Compare the agents' responses.
 2. Identify agreements and disagreements.
-3. Separate verified facts from assumptions.
+3. Separate facts from assumptions.
 4. Explain risks and limitations.
-5. Give a practical final recommendation.
-6. Identify any missing information.
+5. Give a practical recommendation.
+6. Identify missing information.
 7. Never invent research or facts.
 8. Never claim an external action was completed.
-9. Do not guarantee financial results.
+9. Never guarantee financial results.
+10. Mention if an agent failed to respond.
 """
 
-    final_answer = call_agent(
-        client,
-        "Master AI",
-        synthesis_prompt
-    )
+    try:
+
+        final_answer = call_agent(
+            client,
+            "Master AI",
+            synthesis_prompt,
+            max_tokens=1100
+        )
+
+        if not final_answer:
+            raise ValueError("Empty final response")
+
+    except Exception:
+
+        app.logger.exception(
+            "Master synthesis failed"
+        )
+
+        final_answer = (
+            "Master AI نتوانست گزارش نهایی را تولید کند.\n\n"
+            "پاسخ ایجنت‌ها در بخش‌های جداگانه موجود است."
+        )
 
     return {
 
@@ -541,7 +566,9 @@ Requirements:
 
         "selected_agents": selected_agents,
 
-        "selection_reason": plan_data.get("reason", ""),
+        "selection_reason": selection_reason,
+
+        "plan_source": plan_source,
 
         "agent_responses": results,
 
@@ -553,7 +580,7 @@ Requirements:
 
 
 # ==========================================
-# HOME PAGE
+# HOME
 # ==========================================
 
 @app.route("/", methods=["GET"])
@@ -575,13 +602,17 @@ def health():
 
         "project": PROJECT,
 
+        "ai_provider": AI_PROVIDER,
+
+        "model": MODEL,
+
         "time": datetime.now(timezone.utc).isoformat()
 
     })
 
 
 # ==========================================
-# AGENTS LIST
+# AGENTS
 # ==========================================
 
 @app.route("/agents", methods=["GET"])
@@ -593,81 +624,39 @@ def agents():
 
         "agents": list(AGENTS.keys()),
 
-        "model": MODEL,
+        "count": len(AGENTS),
 
-        "provider": AI_PROVIDER
+        "status": "ONLINE"
 
     })
 
 
 # ==========================================
-# PROJECT STATUS
+# PROJECT INFORMATION
 # ==========================================
 
 @app.route("/project", methods=["GET"])
-def project_status():
+def project():
 
     return jsonify({
 
-        "verified_facts": get_project_facts(),
+        "project": PROJECT,
 
-        "memory": load_project_memory()
+        "ai_provider": AI_PROVIDER,
+
+        "model": MODEL,
+
+        "agents": list(AGENTS.keys()),
+
+        "memory": load_project_memory(),
+
+        "status": "ONLINE"
 
     })
 
 
 # ==========================================
-# MULTI-AGENT API
-# ==========================================
-
-@app.route("/orchestrate", methods=["POST"])
-def orchestrate():
-
-    data = request.get_json(silent=True)
-
-    if not isinstance(data, dict):
-
-        return jsonify({
-            "error": "Invalid JSON"
-        }), 400
-
-    message = data.get("message")
-
-    if not isinstance(message, str) or not message.strip():
-
-        return jsonify({
-            "error": "Message is required"
-        }), 400
-
-    message = message.strip()
-
-    if len(message) > MAX_ORCHESTRATOR_MESSAGE_LENGTH:
-
-        return jsonify({
-            "error": "Message is too long"
-        }), 400
-
-    try:
-
-        result = run_orchestrator(message)
-
-        return jsonify(result)
-
-    except Exception:
-
-        app.logger.exception("Orchestrator failed")
-
-        return jsonify({
-
-            "error": "AI orchestration failed. Please try again.",
-
-            "status": "error"
-
-        }), 500
-
-
-# ==========================================
-# CHAT
+# SINGLE AGENT CHAT
 # ==========================================
 
 @app.route("/chat", methods=["POST"])
@@ -703,7 +692,7 @@ def chat():
 
     message = message.strip()
 
-    if len(message) > 12000:
+    if len(message) > MAX_MESSAGE_LENGTH:
 
         return jsonify({
             "error": "Message is too long"
@@ -716,12 +705,9 @@ def chat():
         answer = call_agent(
             client,
             agent,
-            message
+            message,
+            max_tokens=1200
         )
-
-        if not answer:
-
-            answer = "هوش مصنوعی پاسخ متنی تولید نکرد."
 
         return jsonify({
 
@@ -739,7 +725,7 @@ def chat():
 
     except Exception:
 
-        app.logger.exception("Groq API request failed")
+        app.logger.exception("Single agent request failed")
 
         return jsonify({
 
@@ -751,7 +737,57 @@ def chat():
 
 
 # ==========================================
-# APPLICATION START
+# TEAM ORCHESTRATION
+# ==========================================
+
+@app.route("/orchestrate", methods=["POST"])
+def orchestrate():
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+
+        return jsonify({
+            "error": "Invalid JSON"
+        }), 400
+
+    message = data.get("message")
+
+    if not isinstance(message, str) or not message.strip():
+
+        return jsonify({
+            "error": "Message is required"
+        }), 400
+
+    message = message.strip()
+
+    if len(message) > MAX_MESSAGE_LENGTH:
+
+        return jsonify({
+            "error": "Message is too long"
+        }), 400
+
+    try:
+
+        result = run_orchestrator(message)
+
+        return jsonify(result), 200
+
+    except Exception:
+
+        app.logger.exception("Orchestrator failed")
+
+        return jsonify({
+
+            "error": "Team AI service is temporarily unavailable",
+
+            "status": "error"
+
+        }), 500
+
+
+# ==========================================
+# START SERVER
 # ==========================================
 
 if __name__ == "__main__":
