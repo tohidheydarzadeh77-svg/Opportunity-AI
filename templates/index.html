@@ -1,14 +1,8 @@
-<!DOCTYPE html>
-<html lang="fa" dir="rtl">
+<!DOCTYPE html><html lang="fa" dir="rtl">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
-<meta name="theme-color" content="#101827">
-
-<title>Opportunity AI | هوش مصنوعی چندعاملی</title>
-
-<style>
+<meta name="theme-color" content="#101827"><title>Opportunity AI | هوش مصنوعی چندعاملی</title><style>
 * {
     box-sizing: border-box;
 }
@@ -195,6 +189,7 @@ button:active {
     white-space: pre-wrap;
     font-size: 13px;
     line-height: 2;
+    overflow-wrap: anywhere;
 }
 
 .agent-card {
@@ -238,6 +233,8 @@ button:active {
     border-radius: 10px;
     margin-top: 12px;
     font-size: 13px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .hidden {
@@ -261,181 +258,161 @@ button:active {
     background: var(--border);
     margin: 18px 0;
 }
-</style>
-</head>
-
-<body>
-
-<div class="container">
-
-    <header class="header">
-        <div class="logo">⚡ Opportunity AI</div>
-        <div class="subtitle">
-            سیستم هوش مصنوعی چندعاملی و مدیریت ایجنت‌ها
-        </div>
-    </header>
-
-    <div class="status-box">
-        <span>
-            <span id="statusDot" class="status-dot"></span>
-            وضعیت سرور
-        </span>
-
-        <span id="serverStatus">در حال بررسی...</span>
+</style></head><body><div class="container"><header class="header">
+    <div class="logo">⚡ Opportunity AI</div>
+    <div class="subtitle">
+        سیستم هوش مصنوعی چندعاملی و مدیریت ایجنت‌ها
     </div>
+</header>
 
+<div class="status-box">
+    <span>
+        <span id="statusDot" class="status-dot"></span>
+        وضعیت سرور
+    </span>
 
-    <!-- SINGLE AGENT -->
-
-    <section class="card">
-
-        <h2>🤖 گفت‌وگو با یک ایجنت</h2>
-
-        <div class="description">
-            یک ایجنت انتخاب کن و مستقیماً با آن گفت‌وگو کن.
-        </div>
-
-        <label for="agent">انتخاب ایجنت</label>
-
-        <select id="agent">
-
-            <option value="Master AI">Master AI | مدیر کل</option>
-
-            <option value="Business AI">Business AI | کسب‌وکار</option>
-
-            <option value="Trading AI">Trading AI | تحلیل بازار</option>
-
-            <option value="News AI">News AI | اخبار</option>
-
-            <option value="Twitter AI">Twitter AI | شبکه اجتماعی</option>
-
-            <option value="Marketing AI">Marketing AI | بازاریابی</option>
-
-            <option value="Affiliate AI">Affiliate AI | همکاری در فروش</option>
-
-            <option value="Developer AI">Developer AI | توسعه فنی</option>
-
-        </select>
-
-        <label for="message">پیام شما</label>
-
-        <textarea
-            id="message"
-            maxlength="4000"
-            placeholder="درخواست خود را بنویس..."
-        ></textarea>
-
-        <button
-            id="sendButton"
-            class="primary"
-            onclick="sendMessage()"
-        >
-            ارسال درخواست
-        </button>
-
-        <div id="singleLoading" class="loading hidden">
-            در حال دریافت پاسخ از هوش مصنوعی...
-        </div>
-
-        <div id="singleError" class="error hidden"></div>
-
-        <div id="singleResult" class="result">
-
-            <h3>💬 پاسخ ایجنت</h3>
-
-            <div id="singleReply" class="result-text"></div>
-
-        </div>
-
-    </section>
-
-
-    <!-- TEAM ORCHESTRATION -->
-
-    <section class="card">
-
-        <h2>🤝 همکاری تیمی ایجنت‌ها</h2>
-
-        <div class="description">
-            درخواست خود را به Master AI بسپار.
-            او می‌تواند تا سه ایجنت مرتبط را انتخاب کند،
-            پاسخ آن‌ها را دریافت کند و گزارش نهایی ارائه دهد.
-        </div>
-
-        <label for="teamMessage">درخواست برای تیم هوش مصنوعی</label>
-
-        <textarea
-            id="teamMessage"
-            maxlength="4000"
-            placeholder="مثلاً برای Opportunity AI یک برنامه جذب مشتری طراحی کن و از دید کسب‌وکار، بازاریابی و توسعه فنی بررسی کن..."
-        ></textarea>
-
-        <button
-            id="teamButton"
-            class="team-button"
-            onclick="sendTeamMessage()"
-        >
-            🤝 ارسال درخواست به تیم هوش مصنوعی
-        </button>
-
-        <div id="teamLoading" class="loading hidden">
-            <strong>Master AI در حال بررسی درخواست است...</strong>
-            <br>
-            ایجنت‌های مرتبط انتخاب می‌شوند و پاسخ‌ها جمع‌آوری خواهند شد.
-            <br>
-            لطفاً صفحه را نبند.
-        </div>
-
-        <div id="teamError" class="error hidden"></div>
-
-        <div id="teamResults" class="result">
-
-            <h3>📊 گزارش همکاری تیمی</h3>
-
-            <div id="selectionReason" class="result-text"></div>
-
-            <div class="divider"></div>
-
-            <h3>👥 ایجنت‌های انتخاب‌شده</h3>
-
-            <div id="selectedAgents" class="result-text"></div>
-
-            <div class="divider"></div>
-
-            <h3>🧠 پاسخ ایجنت‌ها</h3>
-
-            <div id="agentResponses"></div>
-
-            <div class="final-answer">
-
-                <h3>🏆 جمع‌بندی نهایی Master AI</h3>
-
-                <div id="finalAnswer" class="result-text"></div>
-
-                <button
-                    class="secondary"
-                    onclick="copyFinalAnswer()"
-                >
-                    📋 کپی گزارش نهایی
-                </button>
-
-            </div>
-
-        </div>
-
-    </section>
-
-
-    <footer class="footer">
-        Opportunity AI © 2026
-        <br>
-        AI Agent Orchestration System
-    </footer>
-
+    <span id="serverStatus">در حال بررسی...</span>
 </div>
 
+<!-- SINGLE AGENT -->
 
-<script>
+<section class="card">
+
+    <h2>🤖 گفت‌وگو با یک ایجنت</h2>
+
+    <div class="description">
+        یک ایجنت انتخاب کن و مستقیماً با آن گفت‌وگو کن.
+    </div>
+
+    <label for="agent">انتخاب ایجنت</label>
+
+    <select id="agent">
+        <option value="Master AI">Master AI | مدیر کل</option>
+        <option value="Business AI">Business AI | کسب‌وکار</option>
+        <option value="Trading AI">Trading AI | تحلیل بازار</option>
+        <option value="News AI">News AI | اخبار</option>
+        <option value="Twitter AI">Twitter AI | شبکه اجتماعی</option>
+        <option value="Marketing AI">Marketing AI | بازاریابی</option>
+        <option value="Affiliate AI">Affiliate AI | همکاری در فروش</option>
+        <option value="Developer AI">Developer AI | توسعه فنی</option>
+    </select>
+
+    <label for="message">پیام شما</label>
+
+    <textarea
+        id="message"
+        maxlength="4000"
+        placeholder="درخواست خود را بنویس..."
+    ></textarea>
+
+    <button
+        id="sendButton"
+        class="primary"
+        onclick="sendMessage()"
+    >
+        ارسال درخواست
+    </button>
+
+    <div id="singleLoading" class="loading hidden">
+        در حال دریافت پاسخ از هوش مصنوعی...
+    </div>
+
+    <div id="singleError" class="error hidden"></div>
+
+    <div id="singleResult" class="result">
+
+        <h3>💬 پاسخ ایجنت</h3>
+
+        <div id="singleReply" class="result-text"></div>
+
+    </div>
+
+</section>
+
+<!-- TEAM ORCHESTRATION -->
+
+<section class="card">
+
+    <h2>🤝 همکاری تیمی ایجنت‌ها</h2>
+
+    <div class="description">
+        درخواست خود را به سیستم هوش مصنوعی بسپار.
+        ایجنت‌های مرتبط انتخاب می‌شوند، پاسخ می‌دهند
+        و Master AI گزارش نهایی را آماده می‌کند.
+    </div>
+
+    <label for="teamMessage">
+        درخواست برای تیم هوش مصنوعی
+    </label>
+
+    <textarea
+        id="teamMessage"
+        maxlength="4000"
+        placeholder="مثلاً برای Opportunity AI یک برنامه جذب مشتری طراحی کن و از دید کسب‌وکار، بازاریابی و توسعه فنی بررسی کن..."
+    ></textarea>
+
+    <button
+        id="teamButton"
+        class="team-button"
+        onclick="sendTeamMessage()"
+    >
+        🤝 ارسال درخواست به تیم هوش مصنوعی
+    </button>
+
+    <div id="teamLoading" class="loading hidden">
+        <strong>تیم هوش مصنوعی در حال بررسی درخواست است...</strong>
+        <br>
+        پاسخ ایجنت‌ها در حال جمع‌آوری است.
+        <br>
+        لطفاً صفحه را نبند.
+    </div>
+
+    <div id="teamError" class="error hidden"></div>
+
+    <div id="teamResults" class="result">
+
+        <h3>📊 گزارش همکاری تیمی</h3>
+
+        <div id="selectionReason" class="result-text"></div>
+
+        <div class="divider"></div>
+
+        <h3>👥 ایجنت‌های انتخاب‌شده</h3>
+
+        <div id="selectedAgents" class="result-text"></div>
+
+        <div class="divider"></div>
+
+        <h3>🧠 پاسخ ایجنت‌ها</h3>
+
+        <div id="agentResponses"></div>
+
+        <div class="final-answer">
+
+            <h3>🏆 جمع‌بندی نهایی Master AI</h3>
+
+            <div id="finalAnswer" class="result-text"></div>
+
+            <button
+                class="secondary"
+                onclick="copyFinalAnswer()"
+            >
+                📋 کپی گزارش نهایی
+            </button>
+
+        </div>
+
+    </div>
+
+</section>
+
+<footer class="footer">
+    Opportunity AI © 2026
+    <br>
+    AI Agent Orchestration System
+</footer>
+
+</div><script>
 
 const API_BASE = window.location.origin;
 
@@ -449,36 +426,66 @@ let busy = false;
 // ===============================
 
 function getElement(id) {
+
     return document.getElementById(id);
+
 }
 
 
+// اصلاح اصلی: نمایش واقعی عناصر
+
 function show(id) {
-    getElement(id).classList.remove("hidden");
+
+    const element = getElement(id);
+
+    if (!element) return;
+
+    element.classList.remove("hidden");
+
+    element.style.display = "block";
+
 }
 
 
 function hide(id) {
-    getElement(id).classList.add("hidden");
+
+    const element = getElement(id);
+
+    if (!element) return;
+
+    element.classList.add("hidden");
+
+    element.style.display = "none";
+
 }
 
 
 function setText(id, value) {
-    getElement(id).textContent =
+
+    const element = getElement(id);
+
+    if (!element) return;
+
+    element.textContent =
         value === null || value === undefined
             ? ""
             : String(value);
+
 }
 
 
 function extractText(data) {
 
     if (typeof data === "string") {
+
         return data;
+
     }
 
     if (!data || typeof data !== "object") {
+
         return String(data ?? "");
+
     }
 
     return (
@@ -490,6 +497,7 @@ function extractText(data) {
         data.content ??
         JSON.stringify(data, null, 2)
     );
+
 }
 
 
@@ -509,16 +517,29 @@ function validateMessage(value) {
     const message = value.trim();
 
     if (!message) {
-        throw new Error("لطفاً ابتدا درخواست خود را بنویس.");
+
+        throw new Error(
+            "لطفاً ابتدا درخواست خود را بنویس."
+        );
+
     }
 
     if (message.length > MAX_MESSAGE_LENGTH) {
-        throw new Error("متن درخواست بیش از حد طولانی است.");
+
+        throw new Error(
+            "متن درخواست بیش از حد طولانی است."
+        );
+
     }
 
     return message;
+
 }
 
+
+// ===============================
+// API REQUEST
+// ===============================
 
 async function postJSON(path, payload) {
 
@@ -539,9 +560,15 @@ async function postJSON(path, payload) {
     let data;
 
     try {
+
         data = JSON.parse(raw);
+
     } catch {
-        data = { raw_response: raw };
+
+        data = {
+            raw_response: raw
+        };
+
     }
 
     if (!response.ok) {
@@ -553,12 +580,16 @@ async function postJSON(path, payload) {
             "خطای نامشخص از سمت سرور";
 
         throw new Error(
-            "خطای سرور (" + response.status + "): " + errorMessage
+            "خطای سرور (" +
+            response.status +
+            "): " +
+            errorMessage
         );
 
     }
 
     return data;
+
 }
 
 
@@ -569,6 +600,7 @@ async function postJSON(path, payload) {
 async function checkServer() {
 
     const status = getElement("serverStatus");
+
     const dot = getElement("statusDot");
 
     status.textContent = "در حال اتصال...";
@@ -578,17 +610,19 @@ async function checkServer() {
     try {
 
         const response = await fetch(
-            API_BASE + "/health",
-            { method: "GET" }
+            API_BASE + "/health"
         );
 
         if (!response.ok) {
+
             throw new Error("Server unavailable");
+
         }
 
         const data = await response.json();
 
-        status.textContent = "متصل | " + (data.status || "ONLINE");
+        status.textContent =
+            "متصل | " + (data.status || "ONLINE");
 
         dot.className = "status-dot online";
 
@@ -611,13 +645,13 @@ async function sendMessage() {
 
     if (busy) return;
 
-    const messageInput = getElement("message");
-
     let message;
 
     try {
 
-        message = validateMessage(messageInput.value);
+        message = validateMessage(
+            getElement("message").value
+        );
 
     } catch (error) {
 
@@ -655,11 +689,21 @@ async function sendMessage() {
 
         show("singleResult");
 
+        getElement("singleResult").scrollIntoView({
+            behavior: "smooth",
+            block: "start"
+        });
+
     } catch (error) {
 
         setText("singleError", error.message);
 
         show("singleError");
+
+        getElement("singleError").scrollIntoView({
+            behavior: "smooth",
+            block: "center"
+        });
 
     } finally {
 
@@ -673,7 +717,7 @@ async function sendMessage() {
 
 
 // ===============================
-// TEAM ORCHESTRATION
+// RENDER SELECTED AGENTS
 // ===============================
 
 function renderSelectedAgents(agents) {
@@ -684,7 +728,8 @@ function renderSelectedAgents(agents) {
 
     if (!Array.isArray(agents) || agents.length === 0) {
 
-        box.textContent = "اطلاعات ایجنت‌های انتخاب‌شده دریافت نشد.";
+        box.textContent =
+            "اطلاعات ایجنت‌های انتخاب‌شده دریافت نشد.";
 
         return;
 
@@ -706,6 +751,10 @@ function renderSelectedAgents(agents) {
 }
 
 
+// ===============================
+// RENDER AGENT RESPONSES
+// ===============================
+
 function renderAgentResponses(responses) {
 
     const box = getElement("agentResponses");
@@ -716,7 +765,8 @@ function renderAgentResponses(responses) {
         Array.isArray(responses) && responses.length === 0
     )) {
 
-        box.textContent = "پاسخ جداگانه‌ای دریافت نشد.";
+        box.textContent =
+            "پاسخ جداگانه‌ای دریافت نشد.";
 
         return;
 
@@ -730,23 +780,28 @@ function renderAgentResponses(responses) {
 
     } else if (typeof responses === "object") {
 
-        entries = Object.entries(responses).map(([name, value]) => {
+        entries = Object.entries(responses).map(
+            ([name, value]) => {
 
-            if (typeof value === "object" && value !== null) {
+                if (
+                    typeof value === "object" &&
+                    value !== null
+                ) {
+
+                    return {
+                        agent: name,
+                        ...value
+                    };
+
+                }
 
                 return {
                     agent: name,
-                    ...value
+                    response: value
                 };
 
             }
-
-            return {
-                agent: name,
-                response: value
-            };
-
-        });
+        );
 
     } else {
 
@@ -788,6 +843,10 @@ function renderAgentResponses(responses) {
 }
 
 
+// ===============================
+// TEAM ORCHESTRATION
+// ===============================
+
 async function sendTeamMessage() {
 
     if (busy) return;
@@ -820,13 +879,17 @@ async function sendTeamMessage() {
 
     try {
 
-        const data = await postJSON("/orchestrate", {
+        const data = await postJSON(
+            "/orchestrate",
+            {
+                message: message
+            }
+        );
 
-            message: message
-
-        });
-
-        if (data.status && data.status !== "success") {
+        if (
+            data.status &&
+            data.status !== "success"
+        ) {
 
             throw new Error(
                 data.error ||
@@ -839,12 +902,16 @@ async function sendTeamMessage() {
         setText(
             "selectionReason",
             data.selection_reason ||
-            "دلیل انتخاب ایجنت‌ها توسط Master AI اعلام نشده است."
+            "دلیل انتخاب ایجنت‌ها اعلام نشده است."
         );
 
-        renderSelectedAgents(data.selected_agents);
+        renderSelectedAgents(
+            data.selected_agents
+        );
 
-        renderAgentResponses(data.agent_responses);
+        renderAgentResponses(
+            data.agent_responses
+        );
 
         const finalAnswer =
             data.final_answer ||
@@ -852,15 +919,45 @@ async function sendTeamMessage() {
             data.reply ||
             "گزارش نهایی دریافت نشد.";
 
-        setText("finalAnswer", finalAnswer);
+        setText(
+            "finalAnswer",
+            finalAnswer
+        );
+
+        // نمایش واقعی گزارش تیمی
 
         show("teamResults");
 
+        // رفتن خودکار به بخش گزارش
+
+        setTimeout(() => {
+
+            getElement("teamResults").scrollIntoView({
+
+                behavior: "smooth",
+
+                block: "start"
+
+            });
+
+        }, 150);
+
     } catch (error) {
 
-        setText("teamError", error.message);
+        setText(
+            "teamError",
+            error.message
+        );
 
         show("teamError");
+
+        getElement("teamError").scrollIntoView({
+
+            behavior: "smooth",
+
+            block: "center"
+
+        });
 
     } finally {
 
@@ -879,7 +976,8 @@ async function sendTeamMessage() {
 
 async function copyFinalAnswer() {
 
-    const text = getElement("finalAnswer").textContent;
+    const text =
+        getElement("finalAnswer").textContent;
 
     if (!text.trim()) return;
 
@@ -891,7 +989,8 @@ async function copyFinalAnswer() {
 
     } catch {
 
-        const area = document.createElement("textarea");
+        const area =
+            document.createElement("textarea");
 
         area.value = text;
 
@@ -914,20 +1013,23 @@ async function copyFinalAnswer() {
 // ENTER KEY
 // ===============================
 
-getElement("message").addEventListener("keydown", function(event) {
+getElement("message").addEventListener(
+    "keydown",
+    function(event) {
 
-    if (
-        event.key === "Enter" &&
-        !event.shiftKey
-    ) {
+        if (
+            event.key === "Enter" &&
+            !event.shiftKey
+        ) {
 
-        event.preventDefault();
+            event.preventDefault();
 
-        sendMessage();
+            sendMessage();
+
+        }
 
     }
-
-});
+);
 
 
 // ===============================
@@ -936,7 +1038,5 @@ getElement("message").addEventListener("keydown", function(event) {
 
 checkServer();
 
-</script>
-
-</body>
-  </html>
+</script></body>
+        </html>
