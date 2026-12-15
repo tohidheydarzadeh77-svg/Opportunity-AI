@@ -36,7 +36,7 @@ MAX_ORCHESTRATED_AGENTS = 2
 
 # ==========================================
 
-SECURITY CONFIGURATION
+# SECURITY CONFIGURATION
 
 # ==========================================
 
@@ -74,7 +74,7 @@ return wrapped
 
 # ==========================================
 
-ENVIRONMENT VARIABLES
+# ENVIRONMENT VARIABLES
 
 # ==========================================
 
@@ -105,7 +105,7 @@ PUBLIC_URL = os.environ.get(
 
 # ==========================================
 
-X / TWITTER CONFIGURATION
+# X / TWITTER CONFIGURATION
 
 # ==========================================
 
@@ -140,7 +140,7 @@ and SUPABASE_CONFIGURED
 
 # ==========================================
 
-WEBHOOK SECRETS
+# WEBHOOK SECRETS
 
 # ==========================================
 
@@ -166,7 +166,7 @@ if BALE_BOT_TOKEN else ""
 
 # ==========================================
 
-AI AGENTS
+# AI AGENTS
 
 # ==========================================
 
@@ -263,7 +263,7 @@ Never claim code was tested or deployed unless it was.
 
 # ==========================================
 
-SUPABASE SHARED MEMORY
+# SUPABASE SHARED MEMORY
 
 # ==========================================
 
@@ -510,7 +510,7 @@ return "\n\n".join(pieces)[:9000]
 
 # ==========================================
 
-X PENDING POSTS / SUPABASE
+# X PENDING POSTS / SUPABASE
 
 # ==========================================
 
@@ -561,7 +561,7 @@ def x_get_pending_post(platform, chat_id):
 
 # ==========================================
 
-X OAUTH / SUPABASE HELPERS
+# X OAUTH / SUPABASE HELPERS
 
 # ==========================================
 
@@ -885,7 +885,7 @@ except Exception as error:
 }
 # ==========================================
 
-X POST PUBLISHING
+# X POST PUBLISHING
 
 # ==========================================
 
@@ -987,7 +987,7 @@ def x_generate_post(topic, platform, chat_id):
 
 # ==========================================
 
-X POST COMMAND HANDLERS
+# X POST COMMAND HANDLERS
 
 # ==========================================
 def handle_xpost(chat_id, topic, platform, send, typing):
@@ -1246,7 +1246,7 @@ def handle_xcancel(chat_id, platform, send):
 
 # ==========================================
 
-X CALLBACK
+# X CALLBACK
 
 # ==========================================
 
@@ -1367,7 +1367,7 @@ except Exception as error:
 
 # ==========================================
 
-GROQ AI
+# GROQ AI
 
 # ==========================================
 
@@ -1522,7 +1522,7 @@ Never publish without approval.
 
 # ==========================================
 
-AGENT SELECTION
+# AGENT SELECTION
 
 # ==========================================
 
@@ -1591,7 +1591,7 @@ return (
 
 # ==========================================
 
-TEAM ORCHESTRATOR
+# TEAM ORCHESTRATOR
 
 # ==========================================
 
@@ -1702,7 +1702,7 @@ return {
 }
 # ==========================================
 
-OWNER ACCESS CONTROL
+# OWNER ACCESS CONTROL
 
 # ==========================================
 
@@ -1746,7 +1746,7 @@ return True
 
 # ==========================================
 
-TELEGRAM API
+# TELEGRAM API
 
 # ==========================================
 
@@ -1821,7 +1821,7 @@ TELEGRAM_COMMANDS = {
 
 # ==========================================
 
-HELP
+# HELP
 
 # ==========================================
 
@@ -1874,7 +1874,7 @@ return """🤖 به Opportunity AI خوش آمدی!
 
 # ==========================================
 
-SHARED MESSAGE PROCESSOR
+# SHARED MESSAGE PROCESSOR
 
 # ==========================================
 
@@ -2348,7 +2348,7 @@ send(
 
 # ==========================================
 
-BALE API
+# BALE API
 
 # ==========================================
 
@@ -2433,7 +2433,7 @@ if isinstance(message, dict):
 
 # ==========================================
 
-BALE WEBHOOK
+# BALE WEBHOOK
 
 # ==========================================
 
@@ -2528,7 +2528,7 @@ except Exception as error:
 
 # ==========================================
 
-TELEGRAM WEBHOOK
+# TELEGRAM WEBHOOK
 
 # ==========================================
 
@@ -2641,7 +2641,7 @@ except Exception as error:
 
 # ==========================================
 
-WEB APP
+# WEB APP
 
 # ==========================================
 
@@ -2673,7 +2673,7 @@ return jsonify({
 
 # ==========================================
 
-SUPABASE HEALTH CHECK
+# SUPABASE HEALTH CHECK
 
 # ==========================================
 
@@ -2728,7 +2728,7 @@ except Exception as error:
 
 # ==========================================
 
-AGENTS ROUTE
+# AGENTS ROUTE
 
 # ==========================================
 
@@ -2746,7 +2746,7 @@ return jsonify({
 
 # ==========================================
 
-PROJECT ROUTE
+# PROJECT ROUTE
 
 # ==========================================
 
@@ -2772,7 +2772,7 @@ return jsonify({
 
 # ==========================================
 
-SINGLE AGENT API
+# SINGLE AGENT API
 
 # ==========================================
 
@@ -2848,7 +2848,7 @@ except Exception:
 
 # ==========================================
 
-TEAM API
+# TEAM API
 
 # ==========================================
 
@@ -2901,7 +2901,7 @@ except Exception:
 
 # ==========================================
 
-START WEBHOOKS
+# START WEBHOOKS
 
 # ==========================================
 
@@ -2910,7 +2910,7 @@ register_bale_webhook()
 
 # ==========================================
 
-START APPLICATION
+# START APPLICATION
 
 # ==========================================
 
