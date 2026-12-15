@@ -956,6 +956,7 @@ def x_publish_post(post_text):
 
 
 def x_generate_post(topic, platform, chat_id):
+def x_generate_post(topic, platform, chat_id):
 
     instruction = f"""
 موضوع یا درخواست کاربر:
@@ -966,7 +967,7 @@ def x_generate_post(topic, platform, chat_id):
 قوانین:
 - متن طبیعی، جذاب و قابل انتشار باشد.
 - زبان پست متناسب با زبان درخواست کاربر باشد.
-- متن کوتاه و ترجیحاً کمتر از 280 کاراکتر باشد.
+- متن کوتاه و حداکثر 280 کاراکتر باشد.
 - از هشتگ‌های زیاد استفاده نکن.
 - فقط متن نهایی پست را برگردان.
 - مقدمه، توضیح، عنوان و علامت نقل‌قول اضافه نکن.
@@ -978,7 +979,7 @@ def x_generate_post(topic, platform, chat_id):
         get_client(),
         "Twitter AI",
         instruction,
-        300,
+        1200,
         platform,
         chat_id
     )
@@ -995,12 +996,13 @@ def x_generate_post(topic, platform, chat_id):
     answer = answer.strip('"').strip("'").strip()
 
     if not answer:
-        raise RuntimeError("متن پست تولید نشد")
+        raise RuntimeError(
+            "مدل هوش مصنوعی پاسخ متنی تولید نکرد."
+        )
 
     if len(answer) > 280:
         raise RuntimeError(
-            "متن تولیدشده بیشتر از 280 کاراکتر است. "
-            "دوباره با موضوع کوتاه‌تر تلاش کن."
+            "متن تولیدشده بیشتر از 280 کاراکتر است."
         )
 
     return answer
@@ -1457,12 +1459,66 @@ Never publish without approval.
                         "content": message
                     }
                 ],
-                max_completion_tokens=max_tokens
+                max_completion_tokens=max_tokens,
+                reasoning_effort="low",
+                include_reasoning=False
             )
 
-            answer = response.choices[0].message.content
+            if not response.choices:
+                raise RuntimeError(
+                    "Groq returned no completion choices"
+                )
 
-            return answer.strip() if answer else ""
+            choice = response.choices[0]
+
+            answer = choice.message.content
+
+            if isinstance(answer, list):
+                answer = "".join(
+                    item.get("text", "")
+                    for item in answer
+                    if isinstance(item, dict)
+                )
+
+            if not isinstance(answer, str):
+                answer = ""
+
+            answer = answer.strip()
+
+            if not answer:
+                usage = getattr(response, "usage", None)
+
+                completion_tokens = (
+                    getattr(usage, "completion_tokens", None)
+                    if usage else None
+                )
+
+                app.logger.warning(
+                    "Groq returned empty content: agent=%s finish_reason=%s completion_tokens=%s",
+                    agent,
+                    choice.finish_reason,
+                    completion_tokens
+                )
+
+            return answer
+
+        except Exception as error:
+
+            if is_rate_limit_error(error) and attempt == 0:
+
+                wait = get_wait_seconds(error)
+
+                app.logger.warning(
+                    "Groq rate limit; waiting %.1f seconds",
+                    wait
+                )
+
+                time.sleep(wait)
+                continue
+
+            raise
+
+    return ""
 
         except Exception as error:
 
