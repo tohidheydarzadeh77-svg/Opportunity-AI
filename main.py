@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import time
+import threading
 import re
 import hashlib
 import secrets
@@ -1463,6 +1464,402 @@ def orchestrate():
             "error": "Team AI service is temporarily unavailable",
             "status": "error"
         }), 500
+
+
+# ============================================================
+# XAUUSD 5-MINUTE PAPER PREDICTION / EVALUATION
+# ============================================================
+
+PREDICTION_CRON_SECRET = os.environ.get("PREDICTION_CRON_SECRET", "").strip()
+PREDICTION_TELEGRAM_CHAT_ID = os.environ.get(
+    "PREDICTION_TELEGRAM_CHAT_ID", OWNER_TELEGRAM_ID
+).strip()
+PREDICTION_BALE_CHAT_ID = os.environ.get(
+    "PREDICTION_BALE_CHAT_ID", OWNER_BALE_ID
+).strip()
+BIQUOTE_OHLC_URL = "https://biquote.io/api/XAUUSD/ohlc"
+PREDICTION_TABLE = "xauusd_predictions"
+# Prevent overlapping prediction cycles inside the same Render process.
+PREDICTION_CYCLE_LOCK = threading.Lock()
+
+
+def prediction_iso(value):
+    """Normalize timestamps to UTC ISO-8601 with a Z suffix."""
+    if isinstance(value, (int, float)):
+        # Biquote timestamps may be milliseconds or seconds.
+        stamp = float(value)
+        if stamp > 10_000_000_000:
+            stamp /= 1000.0
+        dt = datetime.fromtimestamp(stamp, tz=timezone.utc)
+    else:
+        raw = str(value).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def get_xauusd_closed_candles(limit=100):
+    url = BIQUOTE_OHLC_URL + "?" + urllib.parse.urlencode({
+        "interval": "5m", "limit": min(max(int(limit), 60), 200)
+    })
+    payload = http_json(url, timeout=20)
+    raw_bars = payload.get("bars") if isinstance(payload, dict) else None
+    if not isinstance(raw_bars, list):
+        raise RuntimeError("Biquote returned an invalid OHLC response")
+
+    bars = []
+    for item in raw_bars:
+        if not isinstance(item, dict) or item.get("isOpen") is True:
+            continue
+        try:
+            bars.append({
+                "open_time": prediction_iso(item.get("openTime")),
+                "open": float(item["open"]),
+                "high": float(item["high"]),
+                "low": float(item["low"]),
+                "close": float(item["close"]),
+                "volume": float(item.get("tickVolume") or item.get("volume") or 0)
+            })
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+    bars.sort(key=lambda x: x["open_time"])
+    # De-duplicate timestamps defensively.
+    unique = {bar["open_time"]: bar for bar in bars}
+    bars = [unique[key] for key in sorted(unique)]
+    if len(bars) < 55:
+        raise RuntimeError("Not enough closed XAUUSD candles for analysis")
+
+    latest_dt = datetime.fromisoformat(bars[-1]["open_time"].replace("Z", "+00:00"))
+    age = (datetime.now(timezone.utc) - latest_dt).total_seconds()
+    # The open time of the last closed M5 bar should normally be within 10 minutes.
+    if age > 900 or age < -120:
+        raise RuntimeError("Biquote XAUUSD candle data is stale or has an invalid timestamp")
+    return bars
+
+
+def ema(values, period):
+    if len(values) < period:
+        return None
+    alpha = 2.0 / (period + 1.0)
+    result = sum(values[:period]) / period
+    for value in values[period:]:
+        result = value * alpha + result * (1.0 - alpha)
+    return result
+
+
+def rsi(values, period=14):
+    if len(values) <= period:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(values)):
+        delta = values[i] - values[i - 1]
+        gains.append(max(delta, 0.0))
+        losses.append(max(-delta, 0.0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = ((avg_gain * (period - 1)) + gains[i]) / period
+        avg_loss = ((avg_loss * (period - 1)) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def atr(bars, period=14):
+    if len(bars) <= period:
+        return None
+    trs = []
+    for i in range(1, len(bars)):
+        cur, prev = bars[i], bars[i - 1]
+        trs.append(max(
+            cur["high"] - cur["low"],
+            abs(cur["high"] - prev["close"]),
+            abs(cur["low"] - prev["close"])
+        ))
+    value = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        value = ((value * (period - 1)) + tr) / period
+    return value
+
+
+def build_xauusd_features(bars):
+    closes = [b["close"] for b in bars]
+    last = bars[-1]
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    rsi14, atr14 = rsi(closes, 14), atr(bars, 14)
+    recent = bars[-20:]
+    candle_range = max(last["high"] - last["low"], 1e-9)
+    return {
+        "last_closed_candle_time_utc": last["open_time"],
+        "entry_price": last["close"],
+        "ema20": round(e20, 4) if e20 is not None else None,
+        "ema50": round(e50, 4) if e50 is not None else None,
+        "rsi14": round(rsi14, 2) if rsi14 is not None else None,
+        "atr14": round(atr14, 4) if atr14 is not None else None,
+        "last_candle_open": last["open"],
+        "last_candle_high": last["high"],
+        "last_candle_low": last["low"],
+        "last_candle_close": last["close"],
+        "last_candle_body_percent": round(
+            abs(last["close"] - last["open"]) / candle_range * 100, 2
+        ),
+        "recent_20_high": max(x["high"] for x in recent),
+        "recent_20_low": min(x["low"] for x in recent),
+        "close_change_5_bars": round(closes[-1] - closes[-6], 4),
+        "close_change_10_bars": round(closes[-1] - closes[-11], 4),
+        "ema_trend": (
+            "UP" if e20 is not None and e50 is not None and e20 > e50
+            else "DOWN" if e20 is not None and e50 is not None and e20 < e50
+            else "NEUTRAL"
+        )
+    }
+
+
+def make_xauusd_prediction(features):
+    client = get_client()
+    prompt = """You are the Trading AI of Opportunity AI. Analyze the supplied XAUUSD 5-minute closed-candle indicators. Predict only the direction of the NEXT completed 5-minute candle relative to the entry price (the close of the latest closed candle). Return ONLY valid JSON, no markdown, with exactly these keys: direction (UP or DOWN), confidence (integer 50-95), rationale (Persian, max 450 characters). You must choose UP or DOWN. Do not claim certainty, do not invent news, and do not give trading execution instructions. If indicators conflict, choose the direction with the slightly stronger evidence and lower confidence. Data: """ + json.dumps(features, ensure_ascii=False)
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": "Return one valid JSON object only."},
+            {"role": "user", "content": prompt}
+        ],
+        max_completion_tokens=250,
+        response_format={"type": "json_object"}
+    )
+    content = response.choices[0].message.content if response.choices else ""
+    data = json.loads(content or "{}")
+    direction = str(data.get("direction", "")).upper().strip()
+    if direction not in ("UP", "DOWN"):
+        raise RuntimeError("Trading AI returned an invalid direction")
+    try:
+        confidence = int(float(data.get("confidence", 50)))
+    except (TypeError, ValueError):
+        confidence = 50
+    confidence = max(50, min(95, confidence))
+    rationale = str(data.get("rationale", "تحلیل کوتاه در دسترس نیست."))[:450]
+    return direction, confidence, rationale
+
+
+def get_prediction_for_candle(candle_open_time):
+    rows = supabase_request("GET", PREDICTION_TABLE, params={
+        "select": "id,candle_open_time,predicted_side,result",
+        "candle_open_time": "eq." + candle_open_time,
+        "limit": "1"
+    })
+    return rows[0] if isinstance(rows, list) and rows else None
+
+
+def save_xauusd_prediction(candle, direction, confidence, rationale):
+    candle_dt = datetime.fromisoformat(candle["open_time"].replace("Z", "+00:00"))
+    prediction_time = datetime.now(timezone.utc)
+    # A five-minute candle opens at candle_dt; the next candle closes at +10m.
+    evaluation_time = candle_dt + timedelta(minutes=10)
+    payload = {
+        "candle_open_time": candle["open_time"],
+        "prediction_time": prediction_time.isoformat().replace("+00:00", "Z"),
+        "evaluation_time": evaluation_time.isoformat().replace("+00:00", "Z"),
+        "entry_price": candle["close"],
+        "predicted_side": direction,
+        "confidence": confidence,
+        "analysis": rationale,
+        "created_at": prediction_time.isoformat().replace("+00:00", "Z")
+    }
+    return supabase_request(
+        "POST", PREDICTION_TABLE, payload=payload,
+        prefer="return=representation"
+    )
+
+
+def evaluate_matured_xauusd_predictions(bars):
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    pending = supabase_request("GET", PREDICTION_TABLE, params={
+        "select": "id,candle_open_time,evaluation_time,entry_price,predicted_side",
+        "result": "is.null",
+        "evaluation_time": "lte." + now,
+        "order": "evaluation_time.asc",
+        "limit": "20"
+    })
+    if not isinstance(pending, list):
+        return []
+
+    by_open = {b["open_time"]: b for b in bars}
+    evaluated = []
+    for item in pending:
+        try:
+            source_dt = datetime.fromisoformat(item["candle_open_time"].replace("Z", "+00:00"))
+            target_time = prediction_iso(source_dt + timedelta(minutes=5))
+            target = by_open.get(target_time)
+            if target is None:
+                continue
+            entry = float(item["entry_price"])
+            exit_price = float(target["close"])
+            side = str(item["predicted_side"]).upper()
+            result = "DRAW" if abs(exit_price - entry) < 0.000001 else (
+                "CORRECT" if ((side == "UP" and exit_price > entry) or
+                              (side == "DOWN" and exit_price < entry)) else "WRONG"
+            )
+            patch = supabase_request("PATCH", PREDICTION_TABLE, params={
+                "id": "eq." + str(item["id"]),
+                "result": "is.null"
+            }, payload={
+                "exit_price": exit_price,
+                "result": result,
+                "evaluated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            }, prefer="return=representation")
+            if isinstance(patch, list) and patch:
+                evaluated.append({"side": side, "result": result,
+                                  "entry": entry, "exit": exit_price})
+        except Exception:
+            app.logger.exception("Could not evaluate XAUUSD prediction id=%s", item.get("id"))
+    return evaluated
+
+
+def get_xauusd_prediction_stats():
+    rows = supabase_request("GET", PREDICTION_TABLE, params={
+        "select": "result,predicted_side,confidence",
+        "result": "not.is.null",
+        "order": "evaluated_at.desc",
+        "limit": "100"
+    })
+    rows = rows if isinstance(rows, list) else []
+    correct = sum(1 for x in rows if x.get("result") == "CORRECT")
+    wrong = sum(1 for x in rows if x.get("result") == "WRONG")
+    draws = sum(1 for x in rows if x.get("result") == "DRAW")
+    decisive = correct + wrong
+    accuracy = (correct / decisive * 100) if decisive else 0.0
+    return {
+        "sample": len(rows), "correct": correct, "wrong": wrong,
+        "draws": draws, "accuracy": accuracy
+    }
+
+
+def send_prediction_report(text):
+    errors = []
+    if PREDICTION_TELEGRAM_CHAT_ID and TELEGRAM_BOT_TOKEN:
+        try:
+            telegram_send_message(PREDICTION_TELEGRAM_CHAT_ID, text)
+        except Exception as error:
+            app.logger.exception("XAUUSD report could not be sent to Telegram")
+            errors.append("Telegram")
+    else:
+        errors.append("Telegram destination/token not configured")
+
+    if PREDICTION_BALE_CHAT_ID and BALE_BOT_TOKEN:
+        try:
+            bale_send_message(PREDICTION_BALE_CHAT_ID, text)
+        except Exception as error:
+            app.logger.exception("XAUUSD report could not be sent to Bale")
+            errors.append("Bale")
+    else:
+        errors.append("Bale destination/token not configured")
+    return errors
+
+
+def run_xauusd_prediction_cycle():
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is not configured")
+    bars = get_xauusd_closed_candles(100)
+    latest = bars[-1]
+
+    evaluated = evaluate_matured_xauusd_predictions(bars)
+    existing = get_prediction_for_candle(latest["open_time"])
+    created = False
+    if existing is None:
+        features = build_xauusd_features(bars)
+        direction, confidence, rationale = make_xauusd_prediction(features)
+        try:
+            save_xauusd_prediction(latest, direction, confidence, rationale)
+            created = True
+        except RuntimeError as error:
+            # A concurrent cron request may have inserted this same candle.
+            if "status 409" not in str(error):
+                raise
+            existing = get_prediction_for_candle(latest["open_time"])
+            if existing is None:
+                raise
+            direction = str(existing.get("predicted_side", direction)).upper()
+            confidence = 0
+            rationale = "برای این کندل پیش‌بینی قبلاً ثبت شده است."
+    else:
+        direction = str(existing.get("predicted_side", "")).upper()
+        confidence = 0
+        rationale = "برای این کندل قبلاً پیش‌بینی ثبت شده؛ پیش‌بینی تکراری ساخته نشد."
+
+    stats = get_xauusd_prediction_stats()
+    entry_price = latest["close"]
+    report = (
+        "🟡 Opportunity AI | آزمایش پیش‌بینی طلا\n"
+        "نماد: XAUUSD | تایم‌فریم: 5 دقیقه\n"
+        f"زمان کندل بسته‌شده (UTC): {latest['open_time']}\n"
+        f"قیمت مبنا: {entry_price:.3f}\n"
+        f"پیش‌بینی کندل بعدی: {'🟢 صعودی (UP)' if direction == 'UP' else '🔴 نزولی (DOWN)' if direction == 'DOWN' else 'نامشخص'}\n"
+        + (f"اطمینان مدل: {confidence}%\n" if confidence else "")
+        + f"تحلیل: {rationale}\n"
+        + ("وضعیت: پیش‌بینی جدید ثبت شد.\n" if created else "وضعیت: پیش‌بینی این کندل از قبل ثبت شده بود.\n")
+        + "\n📊 آمار ۱۰۰ نتیجه ارزیابی‌شده اخیر:\n"
+        f"درست: {stats['correct']} | غلط: {stats['wrong']} | مساوی: {stats['draws']}\n"
+        f"دقت: {stats['accuracy']:.2f}% از {stats['correct'] + stats['wrong']} نتیجه غیرمساوی"
+    )
+    if evaluated:
+        last = evaluated[-1]
+        report += (
+            "\n\nنتیجه پیش‌بینی قبلی: "
+            + ("✅ درست" if last["result"] == "CORRECT" else
+               "❌ غلط" if last["result"] == "WRONG" else "➖ مساوی")
+            + f" | ورود {last['entry']:.3f} → خروج {last['exit']:.3f}"
+        )
+    # Avoid duplicate messages if an external scheduler retries the same candle.
+    errors = send_prediction_report(report) if (created or evaluated) else []
+    return {
+        "status": "success", "symbol": "XAUUSD", "timeframe": "5m",
+        "candle_open_time": latest["open_time"], "prediction": direction,
+        "created": created, "evaluated_count": len(evaluated),
+        "stats": stats, "notification_errors": errors
+    }
+
+
+@app.route("/internal/prediction-cycle", methods=["POST"])
+def internal_prediction_cycle():
+    if not PREDICTION_CRON_SECRET:
+        return jsonify({"error": "PREDICTION_CRON_SECRET is not configured"}), 503
+    supplied = request.headers.get("X-Cron-Secret", "")
+    if not secrets.compare_digest(supplied, PREDICTION_CRON_SECRET):
+        return jsonify({"error": "Unauthorized"}), 401
+    # Cron providers can retry or overlap requests. Never run two cycles
+    # simultaneously in this process; the database unique index is the
+    # second line of defence for duplicate candle predictions.
+    if not PREDICTION_CYCLE_LOCK.acquire(blocking=False):
+        return jsonify({"status": "busy", "message": "Prediction cycle already running"}), 409
+    try:
+        result = run_xauusd_prediction_cycle()
+        return jsonify(result), 200
+    except Exception as error:
+        app.logger.exception("XAUUSD prediction cycle failed")
+        # Do not expose secrets or upstream response bodies.
+        return jsonify({"status": "error", "error": type(error).__name__}), 500
+    finally:
+        PREDICTION_CYCLE_LOCK.release()
+
+
+@app.route("/prediction/health", methods=["GET"])
+def prediction_health():
+    return jsonify({
+        "configured": bool(PREDICTION_CRON_SECRET and SUPABASE_CONFIGURED),
+        "supabase_configured": SUPABASE_CONFIGURED,
+        "biquote_source": "Biquote public OHLC",
+        "symbol": "XAUUSD",
+        "timeframe": "5m",
+        "telegram_destination_configured": bool(PREDICTION_TELEGRAM_CHAT_ID and TELEGRAM_BOT_TOKEN),
+        "bale_destination_configured": bool(PREDICTION_BALE_CHAT_ID and BALE_BOT_TOKEN),
+        "scheduler": "external cron required; no in-process scheduler"
+    })
 
 
 # ============================================================
