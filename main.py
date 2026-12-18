@@ -1966,7 +1966,7 @@ Rules:
                 messages=messages,
                 max_completion_tokens=1024,
                 temperature=0.1,
-                include_reasoning=False,
+                
                 response_format={"type": "json_object"}
             )
 
