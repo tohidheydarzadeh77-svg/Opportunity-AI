@@ -1889,6 +1889,7 @@ def build_xauusd_features(bars):
         )
     }
 
+
 def make_xauusd_prediction(features):
     """
     Generate and validate XAUUSD prediction using Groq.
@@ -1916,7 +1917,7 @@ Analyze XAUUSD 5-minute closed-candle indicators.
 Predict the direction of the NEXT completed 5-minute candle
 relative to the latest closed candle's closing price.
 
-Return ONLY a JSON object.
+Return ONLY one valid JSON object.
 
 Required exact structure:
 {"direction":"UP","confidence":65,"rationale":"تحلیل کوتاه فارسی"}
@@ -1927,7 +1928,6 @@ Rules:
 - rationale: Persian, maximum 450 characters.
 - No markdown.
 - No additional keys.
-- No explanations outside JSON.
 - Never invent market data or news.
 - Never claim certainty.
 """
@@ -1935,8 +1935,6 @@ Rules:
     last_error = None
 
     for attempt in range(2):
-        content = ""
-
         try:
             messages = [
                 {
@@ -1946,7 +1944,8 @@ Rules:
                 {
                     "role": "user",
                     "content": (
-                        "Analyze these indicators:\n"
+                        "Analyze these indicators and return the "
+                        "required JSON prediction:\n"
                         + features_json
                     )
                 }
@@ -1956,31 +1955,44 @@ Rules:
                 messages.append({
                     "role": "user",
                     "content": (
-                        "IMPORTANT: Return one valid JSON object only. "
+                        "Return one complete valid JSON object only. "
                         "Use exactly direction, confidence and rationale. "
-                        "Do not include markdown or extra text."
+                        "Do not return an empty response."
                     )
                 })
 
             response = client.chat.completions.create(
                 model=MODEL,
                 messages=messages,
-                max_completion_tokens=400,
-                temperature=0.1
+                max_completion_tokens=1024,
+                temperature=0.1,
+                include_reasoning=False,
+                response_format={"type": "json_object"}
             )
 
-            content = (
-                response.choices[0].message.content
-                if response.choices
-                else ""
-            )
+            if not response.choices:
+                raise ValueError("Groq returned no choices")
 
-            if not content or not content.strip():
-                raise ValueError("Empty AI response")
+            choice = response.choices[0]
+            message = choice.message
+            content = message.content
+
+            if not isinstance(content, str) or not content.strip():
+                finish_reason = getattr(
+                    choice,
+                    "finish_reason",
+                    None
+                )
+                refusal = getattr(message, "refusal", None)
+
+                raise ValueError(
+                    "Empty AI response: "
+                    f"finish_reason={finish_reason}, "
+                    f"refusal={bool(refusal)}"
+                )
 
             content = content.strip()
 
-            # Remove markdown code fences if present.
             if content.startswith("```"):
                 content = re.sub(
                     r"^```(?:json)?\s*",
@@ -1994,16 +2006,13 @@ Rules:
                     content
                 )
 
-            # Extract JSON object if extra text exists.
             start = content.find("{")
             end = content.rfind("}")
 
             if start == -1 or end <= start:
-                raise ValueError("No JSON object found in AI response")
+                raise ValueError("No JSON object found")
 
-            json_text = content[start:end + 1]
-
-            data = json.loads(json_text)
+            data = json.loads(content[start:end + 1])
 
             if not isinstance(data, dict):
                 raise ValueError("Response is not a JSON object")
@@ -2014,8 +2023,8 @@ Rules:
                 "rationale"
             }
 
-            if not required.issubset(data):
-                raise ValueError("Missing required JSON fields")
+            if set(data.keys()) != required:
+                raise ValueError("Invalid JSON fields")
 
             direction = str(
                 data["direction"]
@@ -2044,7 +2053,8 @@ Rules:
             rationale = rationale[:450]
 
             app.logger.info(
-                "XAUUSD prediction successful: direction=%s confidence=%s",
+                "XAUUSD prediction successful: "
+                "direction=%s confidence=%s",
                 direction,
                 confidence
             )
@@ -2052,13 +2062,14 @@ Rules:
             return direction, confidence, rationale
 
         except Exception as error:
-
             last_error = error
 
             app.logger.warning(
-                "XAUUSD prediction attempt %s failed: error_type=%s",
+                "XAUUSD prediction attempt %s failed: "
+                "error_type=%s details=%s",
                 attempt + 1,
-                type(error).__name__
+                type(error).__name__,
+                str(error)[:200]
             )
 
     app.logger.error(
@@ -2070,6 +2081,7 @@ Rules:
     raise RuntimeError(
         "XAUUSD prediction failed after two attempts"
     ) from None
+
     
 
 
