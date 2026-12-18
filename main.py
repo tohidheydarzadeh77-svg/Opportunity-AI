@@ -1935,6 +1935,7 @@ Rules:
     last_error = None
 
     for attempt in range(2):
+        content = ""
 
         try:
             messages = [
@@ -2055,12 +2056,9 @@ Rules:
             last_error = error
 
             app.logger.warning(
-                "XAUUSD prediction attempt %s failed: "
-                "error_type=%s error=%s response=%s",
+                "XAUUSD prediction attempt %s failed: error_type=%s",
                 attempt + 1,
-                type(error).__name__,
-                str(error)[:300],
-                content[:500] if "content" in locals() else "No response"
+                type(error).__name__
             )
 
     app.logger.error(
@@ -2073,6 +2071,35 @@ Rules:
         "XAUUSD prediction failed after two attempts"
     ) from None
     
+
+
+
+def get_prediction_for_candle(candle_open_time):
+    """
+    Return the already-saved prediction for one five-minute candle.
+    A database read error must raise; treating it as "not found" could
+    create duplicate predictions when Supabase is temporarily unavailable.
+    """
+    normalized_time = prediction_iso(candle_open_time)
+    rows = supabase_request(
+        "GET",
+        PREDICTION_TABLE,
+        params={
+            "select": "id,candle_open_time,predicted_side,confidence,result",
+            "candle_open_time": "eq." + normalized_time,
+            "limit": "2"
+        }
+    )
+
+    if not isinstance(rows, list):
+        raise RuntimeError("Supabase returned an invalid prediction lookup")
+
+    if len(rows) > 1:
+        raise RuntimeError(
+            "Duplicate predictions already exist for candle " + normalized_time
+        )
+
+    return rows[0] if rows else None
 
 
 def save_xauusd_prediction(candle, direction, confidence, rationale):
