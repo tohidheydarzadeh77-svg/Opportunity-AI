@@ -150,85 +150,336 @@ Never claim code was tested or deployed unless it was.
 }
 
 # ============================================================
-# HTTP / SUPABASE HELPERS
+# HTTP JSON REQUEST
 # ============================================================
 
 def http_json(url, method="GET", payload=None, headers=None, timeout=20):
-    request_headers = {"Accept": "application/json"}
+    """
+    Send an HTTP request and receive a JSON response.
+    Logs useful error information without exposing credentials.
+    """
+
+    method = str(method).upper().strip()
+
+    request_headers = {
+        "Accept": "application/json"
+    }
+
     if headers:
         request_headers.update(headers)
 
     data = None
+
     if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        request_headers.setdefault("Content-Type", "application/json")
+        try:
+            data = json.dumps(
+                payload,
+                ensure_ascii=False
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            raise RuntimeError("Invalid JSON request payload") from None
 
-    req = urllib.request.Request(
-        url, data=data, headers=request_headers, method=method
-    )
+        request_headers.setdefault(
+            "Content-Type",
+            "application/json; charset=utf-8"
+        )
+
     try:
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=request_headers,
+            method=method
+        )
+
         with urllib.request.urlopen(req, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            raw = response.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+
+            if not raw.strip():
+                return {}
+
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                app.logger.error(
+                    "HTTP response was not valid JSON: host=%s status=%s",
+                    urllib.parse.urlparse(url).netloc,
+                    response.status
+                )
+                raise RuntimeError(
+                    "Server returned an invalid JSON response"
+                ) from None
+
     except HTTPError as error:
-        app.logger.warning("HTTP request failed: status=%s host=%s",
-                           error.code, urllib.parse.urlparse(url).netloc)
-        raise RuntimeError("HTTP request failed with status " + str(error.code)) from None
-    except (URLError, TimeoutError):
-        raise RuntimeError("Network request failed or timed out") from None
+        try:
+            error_body = error.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+        except Exception:
+            error_body = ""
+
+        app.logger.warning(
+            "HTTP request failed: method=%s host=%s status=%s body=%s",
+            method,
+            urllib.parse.urlparse(url).netloc,
+            error.code,
+            error_body[:1000]
+        )
+
+        raise RuntimeError(
+            "HTTP request failed with status " + str(error.code)
+        ) from None
+
+    except (URLError, TimeoutError, OSError):
+        app.logger.error(
+            "HTTP network error: method=%s host=%s",
+            method,
+            urllib.parse.urlparse(url).netloc
+        )
+
+        raise RuntimeError(
+            "Network request failed or timed out"
+        ) from None
 
 
-def supabase_request(method, table, params=None, payload=None, prefer=None):
-    if not SUPABASE_CONFIGURED:
-        raise RuntimeError("Supabase is not configured")
+# ============================================================
+# SUPABASE REST API
+# ============================================================
 
-    query = "?" + urllib.parse.urlencode(
-        params or {}, doseq=True
-    ) if params else ""
+def supabase_request(
+    method,
+    table,
+    params=None,
+    payload=None,
+    prefer=None
+):
+    """
+    Execute a Supabase REST API request.
 
-    url = f"{SUPABASE_URL}/rest/v1/{table}{query}"
+    Supports:
+    - New Supabase secret keys: sb_secret_...
+    - New Supabase publishable keys: sb_publishable_...
+    - Legacy JWT anon/service_role keys
+
+    Logs Supabase error response bodies for debugging.
+    Never logs API keys or Authorization headers.
+    """
+
+    # --------------------------------------------------------
+    # 1. Check configuration
+    # --------------------------------------------------------
+
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise RuntimeError(
+            "Supabase URL or API key is missing"
+        )
+
+    method = str(method).upper().strip()
+
+    allowed_methods = {
+        "GET",
+        "POST",
+        "PATCH",
+        "DELETE"
+    }
+
+    if method not in allowed_methods:
+        raise RuntimeError(
+            "Unsupported Supabase HTTP method"
+        )
+
+    if not table or not isinstance(table, str):
+        raise RuntimeError(
+            "Invalid Supabase table name"
+        )
+
+    # --------------------------------------------------------
+    # 2. Build request URL
+    # --------------------------------------------------------
+
+    safe_table = urllib.parse.quote(
+        table.strip(),
+        safe=""
+    )
+
+    query = ""
+
+    if params:
+        query = "?" + urllib.parse.urlencode(
+            params,
+            doseq=True
+        )
+
+    url = (
+        SUPABASE_URL.rstrip("/")
+        + "/rest/v1/"
+        + safe_table
+        + query
+    )
+
+    # --------------------------------------------------------
+    # 3. Prepare headers
+    # --------------------------------------------------------
+
+    api_key = SUPABASE_SECRET_KEY.strip()
 
     headers = {
-        "apikey": SUPABASE_SECRET_KEY,
-        "Content-Type": "application/json",
+        "apikey": api_key,
         "Accept": "application/json"
     }
 
-    # کلیدهای قدیمی JWT با کلیدهای جدید sb_secret متفاوت‌اند.
-    if not SUPABASE_SECRET_KEY.startswith("sb_secret_"):
-        headers["Authorization"] = "Bearer " + SUPABASE_SECRET_KEY
+    # New Supabase keys are API keys, not JWT tokens.
+    # Do not send them as Bearer tokens.
 
-    if method in ("POST", "PATCH"):
-        headers["Prefer"] = prefer or "return=minimal"
+    if api_key.startswith("sb_secret_"):
+        pass
+
+    elif api_key.startswith("sb_publishable_"):
+        pass
+
+    # Legacy Supabase keys are JWT tokens.
+    # They must be sent in both headers.
+
+    elif api_key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + api_key
+
+    else:
+        app.logger.error(
+            "Supabase API key format is not recognized"
+        )
+
+        raise RuntimeError(
+            "Unsupported Supabase API key format"
+        )
+
+    # --------------------------------------------------------
+    # 4. Prepare JSON payload
+    # --------------------------------------------------------
 
     data = None
-    if payload is not None:
-        data = json.dumps(
-            payload, ensure_ascii=False
-        ).encode("utf-8")
 
-    req = urllib.request.Request(
-        url, data=data, headers=headers, method=method
-    )
+    if payload is not None:
+        try:
+            data = json.dumps(
+                payload,
+                ensure_ascii=False
+            ).encode("utf-8")
+
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                "Invalid Supabase JSON payload"
+            ) from None
+
+        headers["Content-Type"] = (
+            "application/json; charset=utf-8"
+        )
+
+    # --------------------------------------------------------
+    # 5. Prepare Prefer header
+    # --------------------------------------------------------
+
+    if method in ("POST", "PATCH"):
+        headers["Prefer"] = (
+            prefer or "return=minimal"
+        )
+
+    # --------------------------------------------------------
+    # 6. Send request
+    # --------------------------------------------------------
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            raw = response.read().decode("utf-8")
-            return json.loads(raw) if raw else True
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method=method
+        )
+
+        with urllib.request.urlopen(
+            req,
+            timeout=20
+        ) as response:
+
+            raw = response.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+
+            if not raw.strip():
+                return True
+
+            try:
+                return json.loads(raw)
+
+            except json.JSONDecodeError:
+                app.logger.error(
+                    "Supabase returned invalid JSON: "
+                    "table=%s method=%s status=%s",
+                    table,
+                    method,
+                    response.status
+                )
+
+                raise RuntimeError(
+                    "Supabase returned invalid JSON"
+                ) from None
+
+    # --------------------------------------------------------
+    # 7. Handle Supabase HTTP errors
+    # --------------------------------------------------------
 
     except HTTPError as error:
-        app.logger.error(
-            "Supabase request failed: table=%s status=%s",
-            table, error.code
+
+        try:
+            error_body = error.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+        except Exception:
+            error_body = ""
+
+        # Limit log size and remove line breaks.
+        error_body = (
+            error_body
+            .replace("\n", " ")
+            .replace("\r", " ")
+            [:1200]
         )
+
+        app.logger.error(
+            "Supabase API error: "
+            "table=%s method=%s status=%s body=%s",
+            table,
+            method,
+            error.code,
+            error_body
+        )
+
         raise RuntimeError(
-            "Supabase request failed with status " + str(error.code)
+            "Supabase request failed with status "
+            + str(error.code)
         ) from None
 
-    except (URLError, TimeoutError):
+    # --------------------------------------------------------
+    # 8. Handle network errors
+    # --------------------------------------------------------
+
+    except (URLError, TimeoutError, OSError):
+
+        app.logger.error(
+            "Supabase network error: table=%s method=%s",
+            table,
+            method
+        )
+
         raise RuntimeError(
-            "Supabase network request failed"
+            "Supabase network request failed or timed out"
         ) from None
+
 # ============================================================
 # SHARED MEMORY
 # ============================================================
