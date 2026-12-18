@@ -1889,31 +1889,166 @@ def build_xauusd_features(bars):
         )
     }
 
-
 def make_xauusd_prediction(features):
+    """
+    Generate a validated XAUUSD prediction using Groq.
+    Returns: direction, confidence, rationale
+    """
+
     client = get_client()
-    prompt = """You are the Trading AI of Opportunity AI. Analyze the supplied XAUUSD 5-minute closed-candle indicators. Predict only the direction of the NEXT completed 5-minute candle relative to the entry price (the close of the latest closed candle). Return ONLY valid JSON, no markdown, with exactly these keys: direction (UP or DOWN), confidence (integer 50-95), rationale (Persian, max 450 characters). You must choose UP or DOWN. Do not claim certainty, do not invent news, and do not give trading execution instructions. If indicators conflict, choose the direction with the slightly stronger evidence and lower confidence. Data: """ + json.dumps(features, ensure_ascii=False)
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[
-            {"role": "system", "content": "Return one valid JSON object only."},
-            {"role": "user", "content": prompt}
-        ],
-        max_completion_tokens=250,
-        response_format={"type": "json_object"}
-    )
-    content = response.choices[0].message.content if response.choices else ""
-    data = json.loads(content or "{}")
-    direction = str(data.get("direction", "")).upper().strip()
-    if direction not in ("UP", "DOWN"):
-        raise RuntimeError("Trading AI returned an invalid direction")
+
+    if not isinstance(features, dict) or not features:
+        raise RuntimeError("Invalid XAUUSD prediction features")
+
     try:
-        confidence = int(float(data.get("confidence", 50)))
+        features_json = json.dumps(
+            features,
+            ensure_ascii=False,
+            allow_nan=False
+        )
     except (TypeError, ValueError):
-        confidence = 50
-    confidence = max(50, min(95, confidence))
-    rationale = str(data.get("rationale", "تحلیل کوتاه در دسترس نیست."))[:450]
-    return direction, confidence, rationale
+        raise RuntimeError("Invalid prediction feature data") from None
+
+    system_prompt = """
+You are the Trading AI of Opportunity AI.
+
+Analyze XAUUSD 5-minute CLOSED candle indicators.
+
+Your task:
+Predict the direction of the NEXT completed 5-minute candle
+relative to the latest closed candle's closing price.
+
+Return exactly one JSON object with these keys:
+{
+  "direction": "UP",
+  "confidence": 65,
+  "rationale": "تحلیل کوتاه فارسی"
+}
+
+Rules:
+- direction must be exactly UP or DOWN.
+- confidence must be an integer between 50 and 95.
+- rationale must be Persian and no longer than 450 characters.
+- Never return markdown.
+- Never add extra keys.
+- Never invent news or market data.
+- Never claim certainty.
+- Do not provide trade execution instructions.
+- If indicators conflict, choose the direction with stronger evidence
+  and use lower confidence.
+"""
+
+    user_prompt = (
+        "Analyze these XAUUSD indicators:\n"
+        + features_json
+    )
+
+    last_error = None
+
+    # Try at most twice.
+    for attempt in range(2):
+
+        try:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": system_prompt
+                    },
+                    {
+                        "role": "user",
+                        "content": user_prompt
+                    }
+                ],
+                max_completion_tokens=350,
+                temperature=0.2
+            )
+
+            content = (
+                response.choices[0].message.content
+                if response.choices
+                else ""
+            )
+
+            if not content or not content.strip():
+                raise ValueError("Empty AI response")
+
+            # Parse JSON response.
+            data = json.loads(content.strip())
+
+            if not isinstance(data, dict):
+                raise ValueError("AI response is not a JSON object")
+
+            # Validate required keys.
+            required_keys = {
+                "direction",
+                "confidence",
+                "rationale"
+            }
+
+            if not required_keys.issubset(data.keys()):
+                raise ValueError("Missing required JSON keys")
+
+            direction = str(
+                data["direction"]
+            ).upper().strip()
+
+            if direction not in ("UP", "DOWN"):
+                raise ValueError("Invalid prediction direction")
+
+            # Validate confidence.
+            raw_confidence = data["confidence"]
+
+            if isinstance(raw_confidence, bool):
+                raise ValueError("Invalid confidence")
+
+            confidence = int(float(raw_confidence))
+
+            if not 50 <= confidence <= 95:
+                raise ValueError("Confidence outside allowed range")
+
+            # Validate rationale.
+            rationale = str(
+                data["rationale"]
+            ).strip()
+
+            if not rationale:
+                raise ValueError("Empty prediction rationale")
+
+            rationale = rationale[:450]
+
+            app.logger.info(
+                "XAUUSD AI prediction generated successfully: "
+                "direction=%s confidence=%s attempt=%s",
+                direction,
+                confidence,
+                attempt + 1
+            )
+
+            return direction, confidence, rationale
+
+        except Exception as error:
+
+            last_error = error
+
+            app.logger.warning(
+                "XAUUSD prediction attempt %s failed: %s",
+                attempt + 1,
+                type(error).__name__
+            )
+
+            if attempt == 0:
+                continue
+
+    app.logger.error(
+        "XAUUSD prediction failed after retries: %s",
+        type(last_error).__name__ if last_error else "UnknownError"
+    )
+
+    raise RuntimeError(
+        "XAUUSD AI prediction failed after two attempts"
+    ) from None
 
 
 def get_prediction_for_candle(candle_open_time):
