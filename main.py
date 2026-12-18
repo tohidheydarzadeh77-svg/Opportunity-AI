@@ -1891,14 +1891,13 @@ def build_xauusd_features(bars):
 
 def make_xauusd_prediction(features):
     """
-    Generate a validated XAUUSD prediction using Groq.
-    Returns: direction, confidence, rationale
+    Generate and validate XAUUSD prediction using Groq.
     """
 
     client = get_client()
 
     if not isinstance(features, dict) or not features:
-        raise RuntimeError("Invalid XAUUSD prediction features")
+        raise RuntimeError("Invalid XAUUSD features")
 
     try:
         features_json = json.dumps(
@@ -1907,62 +1906,66 @@ def make_xauusd_prediction(features):
             allow_nan=False
         )
     except (TypeError, ValueError):
-        raise RuntimeError("Invalid prediction feature data") from None
+        raise RuntimeError("Invalid prediction features") from None
 
     system_prompt = """
-You are the Trading AI of Opportunity AI.
+You are Opportunity AI Trading AI.
 
-Analyze XAUUSD 5-minute CLOSED candle indicators.
+Analyze XAUUSD 5-minute closed-candle indicators.
 
-Your task:
 Predict the direction of the NEXT completed 5-minute candle
 relative to the latest closed candle's closing price.
 
-Return exactly one JSON object with these keys:
-{
-  "direction": "UP",
-  "confidence": 65,
-  "rationale": "تحلیل کوتاه فارسی"
-}
+Return ONLY a JSON object.
+
+Required exact structure:
+{"direction":"UP","confidence":65,"rationale":"تحلیل کوتاه فارسی"}
 
 Rules:
-- direction must be exactly UP or DOWN.
-- confidence must be an integer between 50 and 95.
-- rationale must be Persian and no longer than 450 characters.
-- Never return markdown.
-- Never add extra keys.
-- Never invent news or market data.
+- direction: UP or DOWN only.
+- confidence: integer from 50 to 95.
+- rationale: Persian, maximum 450 characters.
+- No markdown.
+- No additional keys.
+- No explanations outside JSON.
+- Never invent market data or news.
 - Never claim certainty.
-- Do not provide trade execution instructions.
-- If indicators conflict, choose the direction with stronger evidence
-  and use lower confidence.
 """
-
-    user_prompt = (
-        "Analyze these XAUUSD indicators:\n"
-        + features_json
-    )
 
     last_error = None
 
-    # Try at most twice.
     for attempt in range(2):
 
         try:
+            messages = [
+                {
+                    "role": "system",
+                    "content": system_prompt
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Analyze these indicators:\n"
+                        + features_json
+                    )
+                }
+            ]
+
+            if attempt == 1:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "IMPORTANT: Return one valid JSON object only. "
+                        "Use exactly direction, confidence and rationale. "
+                        "Do not include markdown or extra text."
+                    )
+                })
+
             response = client.chat.completions.create(
                 model=MODEL,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": system_prompt
-                    },
-                    {
-                        "role": "user",
-                        "content": user_prompt
-                    }
-                ],
-                max_completion_tokens=350,
-                temperature=0.2
+                messages=messages,
+                max_completion_tokens=400,
+                temperature=0.1
             )
 
             content = (
@@ -1974,56 +1977,75 @@ Rules:
             if not content or not content.strip():
                 raise ValueError("Empty AI response")
 
-            # Parse JSON response.
-            data = json.loads(content.strip())
+            content = content.strip()
+
+            # Remove markdown code fences if present.
+            if content.startswith("```"):
+                content = re.sub(
+                    r"^```(?:json)?\s*",
+                    "",
+                    content,
+                    flags=re.IGNORECASE
+                )
+                content = re.sub(
+                    r"\s*```$",
+                    "",
+                    content
+                )
+
+            # Extract JSON object if extra text exists.
+            start = content.find("{")
+            end = content.rfind("}")
+
+            if start == -1 or end <= start:
+                raise ValueError("No JSON object found in AI response")
+
+            json_text = content[start:end + 1]
+
+            data = json.loads(json_text)
 
             if not isinstance(data, dict):
-                raise ValueError("AI response is not a JSON object")
+                raise ValueError("Response is not a JSON object")
 
-            # Validate required keys.
-            required_keys = {
+            required = {
                 "direction",
                 "confidence",
                 "rationale"
             }
 
-            if not required_keys.issubset(data.keys()):
-                raise ValueError("Missing required JSON keys")
+            if not required.issubset(data):
+                raise ValueError("Missing required JSON fields")
 
             direction = str(
                 data["direction"]
             ).upper().strip()
 
             if direction not in ("UP", "DOWN"):
-                raise ValueError("Invalid prediction direction")
+                raise ValueError("Invalid direction")
 
-            # Validate confidence.
             raw_confidence = data["confidence"]
 
             if isinstance(raw_confidence, bool):
-                raise ValueError("Invalid confidence")
+                raise ValueError("Boolean confidence is invalid")
 
             confidence = int(float(raw_confidence))
 
             if not 50 <= confidence <= 95:
                 raise ValueError("Confidence outside allowed range")
 
-            # Validate rationale.
             rationale = str(
                 data["rationale"]
             ).strip()
 
             if not rationale:
-                raise ValueError("Empty prediction rationale")
+                raise ValueError("Empty rationale")
 
             rationale = rationale[:450]
 
             app.logger.info(
-                "XAUUSD AI prediction generated successfully: "
-                "direction=%s confidence=%s attempt=%s",
+                "XAUUSD prediction successful: direction=%s confidence=%s",
                 direction,
-                confidence,
-                attempt + 1
+                confidence
             )
 
             return direction, confidence, rationale
@@ -2033,31 +2055,24 @@ Rules:
             last_error = error
 
             app.logger.warning(
-                "XAUUSD prediction attempt %s failed: %s",
+                "XAUUSD prediction attempt %s failed: "
+                "error_type=%s error=%s response=%s",
                 attempt + 1,
-                type(error).__name__
+                type(error).__name__,
+                str(error)[:300],
+                content[:500] if "content" in locals() else "No response"
             )
 
-            if attempt == 0:
-                continue
-
     app.logger.error(
-        "XAUUSD prediction failed after retries: %s",
-        type(last_error).__name__ if last_error else "UnknownError"
+        "XAUUSD prediction failed after retries: %s: %s",
+        type(last_error).__name__ if last_error else "UnknownError",
+        str(last_error)[:300] if last_error else "Unknown"
     )
 
     raise RuntimeError(
-        "XAUUSD AI prediction failed after two attempts"
+        "XAUUSD prediction failed after two attempts"
     ) from None
-
-
-def get_prediction_for_candle(candle_open_time):
-    rows = supabase_request("GET", PREDICTION_TABLE, params={
-        "select": "id,candle_open_time,predicted_side,result",
-        "candle_open_time": "eq." + candle_open_time,
-        "limit": "1"
-    })
-    return rows[0] if isinstance(rows, list) and rows else None
+    
 
 
 def save_xauusd_prediction(candle, direction, confidence, rationale):
