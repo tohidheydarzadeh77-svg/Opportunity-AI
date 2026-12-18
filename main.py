@@ -182,35 +182,53 @@ def supabase_request(method, table, params=None, payload=None, prefer=None):
     if not SUPABASE_CONFIGURED:
         raise RuntimeError("Supabase is not configured")
 
-    query = "?" + urllib.parse.urlencode(params or {}, doseq=True) if params else ""
+    query = "?" + urllib.parse.urlencode(
+        params or {}, doseq=True
+    ) if params else ""
+
     url = f"{SUPABASE_URL}/rest/v1/{table}{query}"
 
     headers = {
         "apikey": SUPABASE_SECRET_KEY,
-        "Authorization": "Bearer " + SUPABASE_SECRET_KEY,
         "Content-Type": "application/json",
         "Accept": "application/json"
     }
+
+    # کلیدهای قدیمی JWT با کلیدهای جدید sb_secret متفاوت‌اند.
+    if not SUPABASE_SECRET_KEY.startswith("sb_secret_"):
+        headers["Authorization"] = "Bearer " + SUPABASE_SECRET_KEY
+
     if method in ("POST", "PATCH"):
         headers["Prefer"] = prefer or "return=minimal"
 
     data = None
     if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(
+            payload, ensure_ascii=False
+        ).encode("utf-8")
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req = urllib.request.Request(
+        url, data=data, headers=headers, method=method
+    )
+
     try:
         with urllib.request.urlopen(req, timeout=15) as response:
             raw = response.read().decode("utf-8")
             return json.loads(raw) if raw else True
+
     except HTTPError as error:
-        app.logger.error("Supabase request failed: table=%s status=%s",
-                         table, error.code)
-        raise RuntimeError("Supabase request failed with status " + str(error.code)) from None
+        app.logger.error(
+            "Supabase request failed: table=%s status=%s",
+            table, error.code
+        )
+        raise RuntimeError(
+            "Supabase request failed with status " + str(error.code)
+        ) from None
+
     except (URLError, TimeoutError):
-        raise RuntimeError("Supabase network request failed") from None
-
-
+        raise RuntimeError(
+            "Supabase network request failed"
+        ) from None
 # ============================================================
 # SHARED MEMORY
 # ============================================================
