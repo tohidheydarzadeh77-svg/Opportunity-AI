@@ -902,7 +902,8 @@ def get_wait_seconds(error):
     return min(max(float(match.group(1)) + 2, 5), 65) if match else 22
 
 
-def call_agent(client, agent, message, max_tokens=400,
+
+def call_agent(client, agent, message, max_tokens=2500,
                platform=None, chat_id=None):
     if agent not in AGENTS:
         raise ValueError("Unknown agent")
@@ -915,7 +916,8 @@ def call_agent(client, agent, message, max_tokens=400,
         """
 Rules:
 Respond in the user's language.
-Be concise and practical.
+Give complete and useful answers.
+Use headings and lists when helpful.
 Never invent facts or claim external actions.
 Never execute financial transactions.
 Never publish without explicit approval.
@@ -932,25 +934,42 @@ Never publish without explicit approval.
                 ],
                 max_completion_tokens=max_tokens
             )
+
             if not response.choices:
                 raise RuntimeError("Groq returned no completion choices")
 
-            answer = response.choices[0].message.content
+            choice = response.choices[0]
+            answer = choice.message.content
+
             if isinstance(answer, list):
                 answer = "".join(
-                    item.get("text", "") for item in answer
+                    item.get("text", "")
+                    for item in answer
                     if isinstance(item, dict)
                 )
-            return answer.strip() if isinstance(answer, str) else ""
+
+            if not isinstance(answer, str) or not answer.strip():
+                raise RuntimeError("Groq returned an empty answer")
+
+            if getattr(choice, "finish_reason", None) == "length":
+                app.logger.warning(
+                    "Agent response reached token limit: %s", agent
+                )
+
+            return answer.strip()
 
         except Exception as error:
             if is_rate_limit_error(error) and attempt == 0:
                 wait = get_wait_seconds(error)
-                app.logger.warning("Groq rate limit; waiting %.1f seconds", wait)
+                app.logger.warning(
+                    "Groq rate limit; waiting %.1f seconds", wait
+                )
                 time.sleep(wait)
                 continue
             raise
+
     return ""
+
 
 
 def x_generate_post(topic, platform, chat_id):
@@ -1455,14 +1474,14 @@ def process_message(message, send, typing, platform):
         typing(chat_id)
         agent = TELEGRAM_COMMANDS[command]
         save_message(platform, chat_id, "User", "user", user_text)
-        answer = call_agent(get_client(), agent, user_text, 700, platform, chat_id)
+        answer = call_agent(get_client(), agent, user_text, 2500, platform, chat_id)
         save_message(platform, chat_id, agent, "assistant", answer)
         send(chat_id, "🤖 " + agent + "\n\n" + (answer or "پاسخی دریافت نشد."))
         return
 
     typing(chat_id)
     save_message(platform, chat_id, "User", "user", incoming)
-    answer = call_agent(get_client(), "Master AI", incoming, 700, platform, chat_id)
+    answer = call_agent(get_client(), "Master AI", incoming, 2500, platform, chat_id)
     save_message(platform, chat_id, "Master AI", "assistant", answer)
     send(chat_id, "🧠 Master AI\n\n" + (answer or "پاسخی دریافت نشد."))
 
