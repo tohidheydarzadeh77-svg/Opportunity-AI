@@ -560,6 +560,7 @@ def get_chat_history(platform, chat_id, limit=8):
                 "select": "agent,role,content,created_at",
                 "platform": "eq." + str(platform),
                 "chat_id": "eq." + str(chat_id),
+                "role": "in.(user,assistant)",
                 "order": "created_at.desc",
                 "limit": str(limit)
             }
@@ -607,6 +608,202 @@ def save_shared_memory(memory, category="project",
         app.logger.warning("Could not save shared memory: %s", type(error).__name__)
         return False
 
+def save_memory_proposal(platform, chat_id, agent, memory):
+    memory = str(memory).strip()
+
+    if not memory or len(memory) > 1500:
+        return None
+
+    if not SUPABASE_CONFIGURED:
+        return None
+
+    try:
+        rows = supabase_request(
+            "POST",
+            "conversation_messages",
+            payload={
+                "platform": str(platform),
+                "chat_id": str(chat_id),
+                "agent": str(agent),
+                "role": "memory_proposal_pending",
+                "content": memory
+            },
+            prefer="return=representation"
+        )
+
+        if isinstance(rows, list) and rows:
+            return rows[0].get("id")
+
+        return None
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not save memory proposal: %s",
+            type(error).__name__
+        )
+        return None
+
+def get_memory_proposals(platform, chat_id):
+    if not SUPABASE_CONFIGURED:
+        return []
+
+    try:
+        rows = supabase_request(
+            "GET",
+            "conversation_messages",
+            params={
+                "select": "id,agent,content,created_at",
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending",
+                "order": "created_at.asc",
+                "limit": "30"
+            }
+        )
+
+        return rows if isinstance(rows, list) else []
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not load memory proposals: %s",
+            type(error).__name__
+        )
+        return []
+
+def extract_memory_proposal(answer):
+    if not isinstance(answer, str):
+        return answer, None
+
+    marker = "📝 پیشنهاد برای حافظه"
+
+    if marker not in answer:
+        return answer, None
+
+    main_answer, proposal_section = answer.split(marker, 1)
+
+    lines = proposal_section.splitlines()
+    proposal_lines = []
+
+    for line in lines:
+        line = line.strip()
+
+        if not line:
+            continue
+
+        if line.startswith("- ") or line.startswith("• "):
+            proposal_lines.append(line[2:].strip())
+        elif not proposal_lines and ":" not in line:
+            proposal_lines.append(line)
+
+    proposal = " ".join(proposal_lines).strip()
+
+    if not proposal:
+        return answer, None
+
+    return main_answer.strip(), proposal[:1500]
+
+def approve_memory_proposal(platform, chat_id, proposal_id):
+    if not SUPABASE_CONFIGURED:
+        return False, "اتصال Supabase برقرار نیست."
+
+    try:
+        rows = supabase_request(
+            "GET",
+            "conversation_messages",
+            params={
+                "select": "id,agent,content",
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending",
+                "limit": "1"
+            }
+        )
+
+        if not isinstance(rows, list) or not rows:
+            return False, "پیشنهاد پیدا نشد یا قبلاً بررسی شده است."
+
+        proposal = rows[0]
+        memory_text = str(proposal.get("content") or "").strip()
+        agent_name = str(proposal.get("agent") or "Unknown")
+
+        if not memory_text:
+            return False, "متن پیشنهاد خالی است."
+
+        saved = save_shared_memory(
+            memory=memory_text,
+            category="project",
+            source_agent=agent_name,
+            importance=3
+        )
+
+        if not saved:
+            return False, "ذخیره در حافظه مشترک ناموفق بود."
+
+        supabase_request(
+            "PATCH",
+            "conversation_messages",
+            params={
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending"
+            },
+            payload={"role": "memory_proposal_approved"},
+            prefer="return=minimal"
+        )
+
+        return True, "پیشنهاد با موفقیت در حافظه مشترک ذخیره شد."
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not approve memory proposal: %s",
+            type(error).__name__
+        )
+        return False, "هنگام تأیید پیشنهاد خطایی رخ داد."
+
+def reject_memory_proposal(platform, chat_id, proposal_id):
+    if not SUPABASE_CONFIGURED:
+        return False, "اتصال Supabase برقرار نیست."
+
+    try:
+        rows = supabase_request(
+            "GET",
+            "conversation_messages",
+            params={
+                "select": "id",
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending",
+                "limit": "1"
+            }
+        )
+
+        if not isinstance(rows, list) or not rows:
+            return False, "پیشنهاد پیدا نشد یا قبلاً بررسی شده است."
+
+        supabase_request(
+            "PATCH",
+            "conversation_messages",
+            params={
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending"
+            },
+            payload={"role": "memory_proposal_rejected"},
+            prefer="return=minimal"
+        )
+
+        return True, "پیشنهاد حافظه با موفقیت رد شد."
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not reject memory proposal: %s",
+            type(error).__name__
+        )
+        return False, "هنگام رد پیشنهاد خطایی رخ داد."
 
 def load_project_memory():
     try:
@@ -1340,7 +1537,29 @@ def is_authorized_message(message, platform):
     if chat_type and chat_type != "private":
         return False
     return True
+    
+def is_owner_message(message, platform):
+    sender = message.get("from") or {}
+    sender_id = sender.get("id")
+    chat = message.get("chat") or {}
 
+    if platform == "telegram":
+        owner_id = OWNER_TELEGRAM_ID
+    elif platform == "bale":
+        owner_id = OWNER_BALE_ID
+    else:
+        return False
+
+    if not owner_id or sender_id is None:
+        return False
+
+    if str(sender_id) != owner_id:
+        return False
+
+    if chat.get("type") and chat.get("type") != "private":
+        return False
+
+    return True
 
 # ============================================================
 # TELEGRAM API
@@ -1516,6 +1735,69 @@ def process_message(message, send, typing, platform):
             ))
         return
 
+    if command == "/proposals":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه مشاهده پیشنهادهای حافظه را دارد.")
+            return
+
+        proposals = get_memory_proposals(platform, chat_id)
+
+        if not proposals:
+            send(chat_id, "📝 هیچ پیشنهاد حافظه تأییدنشده‌ای وجود ندارد.")
+            return
+
+        output = "📝 پیشنهادهای حافظه در انتظار تأیید مالک:\n\n"
+
+        for item in proposals:
+            output += (
+                "شماره: " + str(item.get("id")) + "\n"
+                "ایجنت: " + str(item.get("agent")) + "\n"
+                "پیشنهاد: " + str(item.get("content")) + "\n"
+                "--------------------\n"
+            )
+
+        output += "\nبرای تأیید: /approve_memory شماره"
+        output += "\nبرای رد: /reject_memory شماره"
+
+        send(chat_id, output)
+        return
+
+    if command == "/approve_memory":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه تأیید پیشنهاد حافظه را دارد.")
+            return
+
+        if not user_text or not user_text.isdigit():
+            send(chat_id, "نحوه استفاده:\n/approve_memory شماره\nمثال:\n/approve_memory 1")
+            return
+
+        ok, result = approve_memory_proposal(
+            platform,
+            chat_id,
+            user_text
+        )
+
+        send(chat_id, ("✅ " if ok else "⚠️ ") + result)
+        return
+
+    if command == "/reject_memory":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه رد پیشنهاد حافظه را دارد.")
+            return
+
+        if not user_text or not user_text.isdigit():
+            send(chat_id, "نحوه استفاده:\n/reject_memory شماره\nمثال:\n/reject_memory 15")
+            return
+
+        ok, result = reject_memory_proposal(
+            platform,
+            chat_id,
+            user_text
+        )
+
+        send(chat_id, ("✅ " if ok else "⚠️ ") + result)
+        return
+    
     if command == "/team":
         if not user_text:
             send(chat_id, "بعد از /team درخواستت را بنویس.")
@@ -1536,12 +1818,39 @@ def process_message(message, send, typing, platform):
         if not user_text:
             send(chat_id, "بعد از دستور، درخواستت را بنویس.\nمثال:\n" + command + " سلام")
             return
+
         typing(chat_id)
         agent = TELEGRAM_COMMANDS[command]
         save_message(platform, chat_id, "User", "user", user_text)
-        answer = call_agent(get_client(), agent, user_text, 2500, platform, chat_id)
+
+        answer = call_agent(
+            get_client(), agent, user_text, 2500, platform, chat_id
+        )
+
+        answer, memory_proposal = extract_memory_proposal(answer)
+
+        if memory_proposal:
+            proposal_id = save_memory_proposal(
+                platform,
+                chat_id,
+                agent,
+                memory_proposal
+            )
+
+            if proposal_id:
+                app.logger.info(
+                    "Memory proposal saved: platform=%s agent=%s id=%s",
+                    platform,
+                    agent,
+                    proposal_id
+                )
+
         save_message(platform, chat_id, agent, "assistant", answer)
-        send(chat_id, "🤖 " + agent + "\n\n" + (answer or "پاسخی دریافت نشد."))
+
+        send(
+            chat_id,
+            "🤖 " + agent + "\n\n" + (answer or "پاسخی دریافت نشد.")
+        )
         return
 
     typing(chat_id)
@@ -1550,7 +1859,7 @@ def process_message(message, send, typing, platform):
     save_message(platform, chat_id, "Master AI", "assistant", answer)
     send(chat_id, "🧠 Master AI\n\n" + (answer or "پاسخی دریافت نشد."))
 
-
+    
 # ============================================================
 # BALE API / WEBHOOK
 # ============================================================
