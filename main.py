@@ -1,0 +1,2908 @@
+import os
+import json
+import logging
+import time
+import threading
+import re
+import hashlib
+import secrets
+import base64
+import urllib.request
+import urllib.parse
+import html
+
+from urllib.error import HTTPError, URLError
+from datetime import datetime, timezone, timedelta
+from functools import wraps
+
+from flask import Flask, jsonify, request, render_template, redirect
+from openai import OpenAI
+
+# ============================================================
+# APPLICATION
+# ============================================================
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+logging.basicConfig(level=logging.INFO)
+
+PROJECT = "Opportunity AI"
+MODEL = "openai/gpt-oss-20b"
+AI_PROVIDER = "Groq"
+MAX_MESSAGE_LENGTH = 6000
+MAX_ORCHESTRATED_AGENTS = 2
+
+# ============================================================
+# SECURITY / ENVIRONMENT
+# ============================================================
+
+def env_bool(name, default=False):
+    return os.environ.get(name, str(default)).strip().lower() in (
+        "true", "1", "yes", "on"
+    )
+
+PRIVATE_MODE = env_bool("PRIVATE_MODE", True)
+OWNER_TELEGRAM_ID = os.environ.get("OWNER_TELEGRAM_ID", "").strip()
+OWNER_BALE_ID = os.environ.get("OWNER_BALE_ID", "").strip()
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+BALE_BOT_TOKEN = os.environ.get("BALE_BOT_TOKEN", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
+SUPABASE_CONFIGURED = bool(SUPABASE_URL and SUPABASE_SECRET_KEY)
+
+PUBLIC_URL = os.environ.get(
+    "RENDER_EXTERNAL_URL",
+    "https://opportunity-ai-tfgr.onrender.com"
+).strip().rstrip("/")
+
+# ============================================================
+# X / TWITTER CONFIGURATION
+# ============================================================
+
+X_CLIENT_ID = os.environ.get("X_CLIENT_ID", "").strip()
+X_CLIENT_SECRET = os.environ.get("X_CLIENT_SECRET", "").strip()
+X_REDIRECT_URI = PUBLIC_URL + "/x/callback"
+
+X_AUTH_URL = "https://x.com/i/oauth2/authorize"
+X_TOKEN_URL = "https://api.x.com/2/oauth2/token"
+X_API_BASE = "https://api.x.com/2"
+X_SCOPES = ["tweet.read", "tweet.write", "users.read", "offline.access"]
+
+X_CONFIGURED = bool(
+    X_CLIENT_ID and X_CLIENT_SECRET and SUPABASE_CONFIGURED
+)
+
+# ============================================================
+# WEBHOOK SECRETS
+# ============================================================
+
+TELEGRAM_WEBHOOK_SECRET = (
+    hashlib.sha256(
+        (TELEGRAM_BOT_TOKEN + ":opportunity-ai-webhook").encode()
+    ).hexdigest()
+    if TELEGRAM_BOT_TOKEN else ""
+)
+
+BALE_WEBHOOK_PATH = (
+    hashlib.sha256(
+        (BALE_BOT_TOKEN + ":opportunity-ai-bale-webhook").encode()
+    ).hexdigest()[:40]
+    if BALE_BOT_TOKEN else ""
+)
+
+# ============================================================
+# AI AGENTS
+# ============================================================
+
+AGENTS = {
+    "Master AI": """
+You are the CEO and strategic manager of Opportunity AI.
+Coordinate the team, analyze opportunities, create practical strategies,
+compare responses, identify risks, prioritize free solutions,
+never invent facts, never guarantee financial results,
+and never publish or spend money without approval.
+Reply in Persian when appropriate.
+""",
+    "Business AI": """
+You are a professional business strategist.
+Analyze business opportunities, revenue models, customer acquisition,
+costs, risks, competition and growth. Prioritize free and low-cost methods.
+Never guarantee revenue.
+""",
+    "Trading AI": """
+You are a professional financial market analyst.
+Analyze gold/XAUUSD, Forex, crypto, technical and fundamental analysis,
+market structure and risk management. Explain bullish and bearish scenarios.
+Never guarantee profits or execute trades.
+""",
+    "News AI": """
+You are an international news and economic analyst.
+Analyze international news, economic developments, financial-market
+implications and geopolitical risks. Never invent news or claim to have
+searched the internet if no search occurred.
+""",
+    
+"Twitter AI": """
+You are an expert in X/Twitter and social media.
+Create engaging posts, content strategies, audience-growth and engagement plans.
+Never publish without explicit approval.
+Never claim to have published unless the API confirms success.
+""",
+
+
+    "Marketing AI": """
+You are a professional marketing strategist.
+Analyze marketing opportunities, advertising, target audiences,
+customer acquisition and conversion. Prioritize free methods.
+Never invent campaign results.
+""",
+    "Affiliate AI": """
+You are an affiliate marketing specialist.
+Analyze affiliate opportunities, commission structures, referral strategies,
+product partnerships and promotion. Never invent commission rates.
+""",
+    "Developer AI": """
+You are a senior software developer.
+Review Python/Flask code, find bugs, improve architecture and suggest
+reliable low-cost infrastructure. Explain clearly.
+Never claim code was tested or deployed unless it was.
+"""
+}
+
+# ============================================================
+# HTTP JSON REQUEST
+# ============================================================
+
+def http_json(url, method="GET", payload=None, headers=None, timeout=20):
+    """
+    Send an HTTP request and receive a JSON response.
+    Logs useful error information without exposing credentials.
+    """
+
+    method = str(method).upper().strip()
+
+    request_headers = {
+        "Accept": "application/json"
+    }
+
+    if headers:
+        request_headers.update(headers)
+
+    data = None
+
+    if payload is not None:
+        try:
+            data = json.dumps(
+                payload,
+                ensure_ascii=False
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            raise RuntimeError("Invalid JSON request payload") from None
+
+        request_headers.setdefault(
+            "Content-Type",
+            "application/json; charset=utf-8"
+        )
+
+    try:
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=request_headers,
+            method=method
+        )
+
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+
+            if not raw.strip():
+                return {}
+
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                app.logger.error(
+                    "HTTP response was not valid JSON: host=%s status=%s",
+                    urllib.parse.urlparse(url).netloc,
+                    response.status
+                )
+                raise RuntimeError(
+                    "Server returned an invalid JSON response"
+                ) from None
+
+    except HTTPError as error:
+        try:
+            error_body = error.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+        except Exception:
+            error_body = ""
+
+        app.logger.warning(
+            "HTTP request failed: method=%s host=%s status=%s body=%s",
+            method,
+            urllib.parse.urlparse(url).netloc,
+            error.code,
+            error_body[:1000]
+        )
+
+        raise RuntimeError(
+            "HTTP request failed with status " + str(error.code)
+        ) from None
+
+    except (URLError, TimeoutError, OSError):
+        app.logger.error(
+            "HTTP network error: method=%s host=%s",
+            method,
+            urllib.parse.urlparse(url).netloc
+        )
+
+        raise RuntimeError(
+            "Network request failed or timed out"
+        ) from None
+
+
+# ============================================================
+# SUPABASE REST API
+# ============================================================
+
+def supabase_request(
+    method,
+    table,
+    params=None,
+    payload=None,
+    prefer=None
+):
+    """
+    Execute a Supabase REST API request.
+
+    Supports:
+    - New Supabase secret keys: sb_secret_...
+    - New Supabase publishable keys: sb_publishable_...
+    - Legacy JWT anon/service_role keys
+
+    Logs Supabase error response bodies for debugging.
+    Never logs API keys or Authorization headers.
+    """
+
+    # --------------------------------------------------------
+    # 1. Check configuration
+    # --------------------------------------------------------
+
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise RuntimeError(
+            "Supabase URL or API key is missing"
+        )
+
+    method = str(method).upper().strip()
+
+    allowed_methods = {
+        "GET",
+        "POST",
+        "PATCH",
+        "DELETE"
+    }
+
+    if method not in allowed_methods:
+        raise RuntimeError(
+            "Unsupported Supabase HTTP method"
+        )
+
+    if not table or not isinstance(table, str):
+        raise RuntimeError(
+            "Invalid Supabase table name"
+        )
+
+    # --------------------------------------------------------
+    # 2. Build request URL
+    # --------------------------------------------------------
+
+    safe_table = urllib.parse.quote(
+        table.strip(),
+        safe=""
+    )
+
+    query = ""
+
+    if params:
+        query = "?" + urllib.parse.urlencode(
+            params,
+            doseq=True
+        )
+
+    url = (
+        SUPABASE_URL.rstrip("/")
+        + "/rest/v1/"
+        + safe_table
+        + query
+    )
+
+    # --------------------------------------------------------
+    # 3. Prepare headers
+    # --------------------------------------------------------
+
+    api_key = SUPABASE_SECRET_KEY.strip()
+
+    headers = {
+        "apikey": api_key,
+        "Accept": "application/json"
+    }
+
+    # New Supabase keys are API keys, not JWT tokens.
+    # Do not send them as Bearer tokens.
+
+    if api_key.startswith("sb_secret_"):
+        pass
+
+    elif api_key.startswith("sb_publishable_"):
+        pass
+
+    # Legacy Supabase keys are JWT tokens.
+    # They must be sent in both headers.
+
+    elif api_key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + api_key
+
+    else:
+        app.logger.error(
+            "Supabase API key format is not recognized"
+        )
+
+        raise RuntimeError(
+            "Unsupported Supabase API key format"
+        )
+
+    # --------------------------------------------------------
+    # 4. Prepare JSON payload
+    # --------------------------------------------------------
+
+    data = None
+
+    if payload is not None:
+        try:
+            data = json.dumps(
+                payload,
+                ensure_ascii=False
+            ).encode("utf-8")
+
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                "Invalid Supabase JSON payload"
+            ) from None
+
+        headers["Content-Type"] = (
+            "application/json; charset=utf-8"
+        )
+
+    # --------------------------------------------------------
+    # 5. Prepare Prefer header
+    # --------------------------------------------------------
+
+    if method in ("POST", "PATCH"):
+        headers["Prefer"] = (
+            prefer or "return=minimal"
+        )
+
+    # --------------------------------------------------------
+    # 6. Send request
+    # --------------------------------------------------------
+
+    try:
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method=method
+        )
+
+        with urllib.request.urlopen(
+            req,
+            timeout=20
+        ) as response:
+
+            raw = response.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+
+            if not raw.strip():
+                return True
+
+            try:
+                return json.loads(raw)
+
+            except json.JSONDecodeError:
+                app.logger.error(
+                    "Supabase returned invalid JSON: "
+                    "table=%s method=%s status=%s",
+                    table,
+                    method,
+                    response.status
+                )
+
+                raise RuntimeError(
+                    "Supabase returned invalid JSON"
+                ) from None
+
+    # --------------------------------------------------------
+    # 7. Handle Supabase HTTP errors
+    # --------------------------------------------------------
+
+    except HTTPError as error:
+
+        try:
+            error_body = error.read().decode(
+                "utf-8",
+                errors="replace"
+            )
+        except Exception:
+            error_body = ""
+
+        # Limit log size and remove line breaks.
+        error_body = (
+            error_body
+            .replace("\n", " ")
+            .replace("\r", " ")
+            [:1200]
+        )
+
+        app.logger.error(
+            "Supabase API error: "
+            "table=%s method=%s status=%s body=%s",
+            table,
+            method,
+            error.code,
+            error_body
+        )
+
+        raise RuntimeError(
+            "Supabase request failed with status "
+            + str(error.code)
+        ) from None
+
+    # --------------------------------------------------------
+    # 8. Handle network errors
+    # --------------------------------------------------------
+
+    except (URLError, TimeoutError, OSError):
+
+        app.logger.error(
+            "Supabase network error: table=%s method=%s",
+            table,
+            method
+        )
+
+        raise RuntimeError(
+            "Supabase network request failed or timed out"
+        ) from None
+
+
+def supabase_rpc(function_name, payload=None):
+    """Call a PostgreSQL RPC function through Supabase REST."""
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is not configured")
+
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", str(function_name or "")):
+        raise RuntimeError("Invalid Supabase RPC function name")
+
+    api_key = SUPABASE_SECRET_KEY.strip()
+    headers = {
+        "apikey": api_key,
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8"
+    }
+
+    if api_key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + api_key
+    elif not (api_key.startswith("sb_secret_") or api_key.startswith("sb_publishable_")):
+        raise RuntimeError("Unsupported Supabase API key format")
+
+    url = SUPABASE_URL.rstrip("/") + "/rest/v1/rpc/" + function_name
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload or {}, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=20) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else []
+    except HTTPError as error:
+        body = ""
+        try:
+            body = error.read().decode("utf-8", errors="replace")[:1000]
+        except Exception:
+            pass
+        app.logger.error("Supabase RPC failed: function=%s status=%s body=%s",
+                         function_name, error.code, body.replace("\n", " "))
+        raise RuntimeError("Supabase RPC failed with status " + str(error.code)) from None
+    except (URLError, TimeoutError, OSError):
+        app.logger.error("Supabase RPC network error: function=%s", function_name)
+        raise RuntimeError("Supabase RPC network request failed or timed out") from None
+
+# ============================================================
+# SHARED MEMORY
+# ============================================================
+
+def save_message(platform, chat_id, agent, role, content):
+    if not SUPABASE_CONFIGURED or not content:
+        return
+    try:
+        supabase_request(
+            "POST", "conversation_messages",
+            payload={
+                "platform": str(platform),
+                "chat_id": str(chat_id),
+                "agent": str(agent),
+                "role": str(role),
+                "content": str(content)[:12000]
+            }
+        )
+    except Exception as error:
+        app.logger.warning("Could not save conversation: %s", type(error).__name__)
+
+
+def get_chat_history(platform, chat_id, limit=8):
+    if not SUPABASE_CONFIGURED:
+        return []
+    try:
+        rows = supabase_request(
+            "GET", "conversation_messages",
+            params={
+                "select": "agent,role,content,created_at",
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "in.(user,assistant)",
+                "order": "created_at.desc",
+                "limit": str(limit)
+            }
+        ) or []
+        return list(reversed(rows))
+    except Exception as error:
+        app.logger.warning("Could not load chat history: %s", type(error).__name__)
+        return []
+
+
+def get_shared_memories(limit=20):
+    if not SUPABASE_CONFIGURED:
+        return []
+    try:
+        return supabase_request(
+            "GET", "shared_memories",
+            params={
+                "select": "category,memory,source_agent,importance,updated_at",
+                "order": "importance.desc,updated_at.desc",
+                "limit": str(limit)
+            }
+        ) or []
+    except Exception as error:
+        app.logger.warning("Could not load shared memories: %s", type(error).__name__)
+        return []
+
+
+def save_shared_memory(memory, category="project",
+                       source_agent="Master AI", importance=3):
+    memory = str(memory).strip()
+    if not memory or len(memory) > 1500 or not SUPABASE_CONFIGURED:
+        return False
+    try:
+        supabase_request(
+            "POST", "shared_memories",
+            payload={
+                "category": str(category)[:80],
+                "memory": memory,
+                "source_agent": str(source_agent)[:80],
+                "importance": max(1, min(5, int(importance)))
+            }
+        )
+        return True
+    except Exception as error:
+        app.logger.warning("Could not save shared memory: %s", type(error).__name__)
+        return False
+
+def save_memory_proposal(platform, chat_id, agent, memory):
+    memory = str(memory).strip()
+
+    if not memory or len(memory) > 1500:
+        return None
+
+    if not SUPABASE_CONFIGURED:
+        return None
+
+    try:
+        rows = supabase_request(
+            "POST",
+            "conversation_messages",
+            payload={
+                "platform": str(platform),
+                "chat_id": str(chat_id),
+                "agent": str(agent),
+                "role": "memory_proposal_pending",
+                "content": memory
+            },
+            prefer="return=representation"
+        )
+
+        if isinstance(rows, list) and rows:
+            return rows[0].get("id")
+
+        return None
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not save memory proposal: %s",
+            type(error).__name__
+        )
+        return None
+
+def get_memory_proposals(platform, chat_id):
+    if not SUPABASE_CONFIGURED:
+        return []
+
+    try:
+        rows = supabase_request(
+            "GET",
+            "conversation_messages",
+            params={
+                "select": "id,agent,content,created_at",
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending",
+                "order": "created_at.asc",
+                "limit": "30"
+            }
+        )
+
+        return rows if isinstance(rows, list) else []
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not load memory proposals: %s",
+            type(error).__name__
+        )
+        return []
+
+def extract_memory_proposal(answer):
+    if not isinstance(answer, str):
+        return answer, None
+
+    marker = "📝 پیشنهاد برای حافظه"
+
+    if marker not in answer:
+        return answer, None
+
+    main_answer, proposal_section = answer.split(marker, 1)
+
+    lines = proposal_section.splitlines()
+    proposal_lines = []
+
+    for line in lines:
+        line = line.strip()
+
+        if not line:
+            continue
+
+        if line.startswith("- ") or line.startswith("• "):
+            proposal_lines.append(line[2:].strip())
+        elif not proposal_lines and ":" not in line:
+            proposal_lines.append(line)
+
+    proposal = " ".join(proposal_lines).strip()
+
+    if not proposal:
+        return answer, None
+
+    return main_answer.strip(), proposal[:1500]
+
+def approve_memory_proposal(platform, chat_id, proposal_id):
+    if not SUPABASE_CONFIGURED:
+        return False, "اتصال Supabase برقرار نیست."
+
+    try:
+        rows = supabase_request(
+            "GET",
+            "conversation_messages",
+            params={
+                "select": "id,agent,content",
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending",
+                "limit": "1"
+            }
+        )
+
+        if not isinstance(rows, list) or not rows:
+            return False, "پیشنهاد پیدا نشد یا قبلاً بررسی شده است."
+
+        proposal = rows[0]
+        memory_text = str(proposal.get("content") or "").strip()
+        agent_name = str(proposal.get("agent") or "Unknown")
+
+        if not memory_text:
+            return False, "متن پیشنهاد خالی است."
+
+        # Idempotency guard: if the memory was inserted but marking the
+        # proposal failed, a retry must not create a duplicate memory.
+        existing = supabase_request(
+            "GET",
+            "shared_memories",
+            params={
+                "select": "memory,source_agent",
+                "memory": "eq." + memory_text,
+                "source_agent": "eq." + agent_name,
+                "limit": "1"
+            }
+        ) or []
+
+        if not existing:
+            saved = save_shared_memory(
+                memory=memory_text,
+                category="project",
+                source_agent=agent_name,
+                importance=3
+            )
+            if not saved:
+                return False, "ذخیره در حافظه مشترک ناموفق بود."
+
+        # Only mark approved after the memory is confirmed present.
+        supabase_request(
+            "PATCH",
+            "conversation_messages",
+            params={
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending"
+            },
+            payload={"role": "memory_proposal_approved"},
+            prefer="return=minimal"
+        )
+
+        return True, "پیشنهاد با موفقیت در حافظه مشترک ذخیره شد."
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not approve memory proposal: %s",
+            type(error).__name__
+        )
+        return False, "هنگام تأیید پیشنهاد خطایی رخ داد."
+
+def reject_memory_proposal(platform, chat_id, proposal_id):
+    if not SUPABASE_CONFIGURED:
+        return False, "اتصال Supabase برقرار نیست."
+
+    try:
+        rows = supabase_request(
+            "GET",
+            "conversation_messages",
+            params={
+                "select": "id",
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending",
+                "limit": "1"
+            }
+        )
+
+        if not isinstance(rows, list) or not rows:
+            return False, "پیشنهاد پیدا نشد یا قبلاً بررسی شده است."
+
+        supabase_request(
+            "PATCH",
+            "conversation_messages",
+            params={
+                "id": "eq." + str(proposal_id),
+                "platform": "eq." + str(platform),
+                "chat_id": "eq." + str(chat_id),
+                "role": "eq.memory_proposal_pending"
+            },
+            payload={"role": "memory_proposal_rejected"},
+            prefer="return=minimal"
+        )
+
+        return True, "پیشنهاد حافظه با موفقیت رد شد."
+
+    except Exception as error:
+        app.logger.warning(
+            "Could not reject memory proposal: %s",
+            type(error).__name__
+        )
+        return False, "هنگام رد پیشنهاد خطایی رخ داد."
+
+def load_project_memory():
+    try:
+        path = os.path.join(os.path.dirname(__file__), "project_memory.json")
+        with open(path, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except Exception:
+        return {}
+
+
+def compact_memory():
+    return json.dumps(load_project_memory(), ensure_ascii=False)[:2500]
+
+
+def memory_context(platform=None, chat_id=None):
+    pieces = []
+    project_memory = compact_memory()
+    if project_memory and project_memory != "{}":
+        pieces.append("Static project memory: " + project_memory)
+
+    shared = get_shared_memories()
+    if shared:
+        pieces.append(
+            "Shared memories:\n" + "\n".join(
+                f"- [{item.get('category', 'project')}] {item.get('memory', '')}"
+                for item in shared
+            )
+        )
+
+    if platform is not None and chat_id is not None:
+        history = get_chat_history(platform, chat_id)
+        if history:
+            pieces.append(
+                "Recent conversation:\n" + "\n".join(
+                    f"{item.get('role', '')} ({item.get('agent', '')}): "
+                    f"{item.get('content', '')}" for item in history
+                )
+            )
+    return "\n\n".join(pieces)[:9000]
+
+
+# ============================================================
+# X OAUTH / TOKEN HELPERS
+# ============================================================
+
+def x_http_request(url, method="GET", payload=None, headers=None):
+    request_headers = {"Accept": "application/json"}
+    if headers:
+        request_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = urllib.parse.urlencode(payload).encode("utf-8")
+        request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as response:
+            raw = response.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except HTTPError as error:
+        app.logger.warning("X OAuth request failed: status=%s", error.code)
+        raise RuntimeError("X authentication request failed with status " + str(error.code)) from None
+    except (URLError, TimeoutError):
+        raise RuntimeError("X authentication network request failed") from None
+
+
+def x_basic_auth_header():
+    raw = (
+        urllib.parse.quote(X_CLIENT_ID, safe="") + ":" +
+        urllib.parse.quote(X_CLIENT_SECRET, safe="")
+    )
+    encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+    return "Basic " + encoded
+
+
+def x_save_oauth_state(state, verifier):
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    supabase_request(
+        "POST", "x_oauth_states",
+        payload={"state": state, "code_verifier": verifier, "expires_at": expires_at}
+    )
+
+
+def x_get_oauth_state(state):
+    rows = supabase_request(
+        "GET", "x_oauth_states",
+        params={
+            "select": "state,code_verifier,expires_at",
+            "state": "eq." + state,
+            "limit": "1"
+        }
+    ) or []
+    return rows[0] if rows else None
+
+
+def x_delete_oauth_state(state):
+    supabase_request("DELETE", "x_oauth_states",
+                     params={"state": "eq." + state})
+
+
+def x_create_authorization_url():
+    if not X_CONFIGURED:
+        raise RuntimeError("X credentials or Supabase are not configured")
+
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()
+    ).decode("ascii").rstrip("=")
+
+    x_save_oauth_state(state, verifier)
+    params = {
+        "response_type": "code",
+        "client_id": X_CLIENT_ID,
+        "redirect_uri": X_REDIRECT_URI,
+        "scope": " ".join(X_SCOPES),
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256"
+    }
+    return X_AUTH_URL + "?" + urllib.parse.urlencode(params)
+
+
+def x_exchange_code(code, verifier):
+    return x_http_request(
+        X_TOKEN_URL, method="POST",
+        payload={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": X_REDIRECT_URI,
+            "code_verifier": verifier
+        },
+        headers={"Authorization": x_basic_auth_header()}
+    )
+
+
+def x_get_user(access_token):
+    return http_json(
+        X_API_BASE + "/users/me",
+        headers={"Authorization": "Bearer " + access_token},
+        timeout=25
+    )
+
+
+def x_save_tokens(token_data, user_data):
+    expires_in = int(token_data.get("expires_in", 7200))
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+    ).isoformat()
+    user = user_data.get("data") or {}
+
+    scopes = token_data.get("scope", "")
+    if isinstance(scopes, list):
+        scopes = " ".join(scopes)
+
+    payload = {
+        "id": 1,
+        "access_token": token_data["access_token"],
+        "refresh_token": token_data.get("refresh_token"),
+        "token_type": token_data.get("token_type", "bearer"),
+        "scope": str(scopes),
+        "expires_at": expires_at,
+        "x_user_id": str(user.get("id", "")),
+        "username": str(user.get("username", "")),
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }
+    supabase_request(
+        "POST", "x_oauth_tokens", payload=payload,
+        prefer="resolution=merge-duplicates,return=minimal"
+    )
+
+
+def x_get_saved_tokens():
+    rows = supabase_request(
+        "GET", "x_oauth_tokens",
+        params={
+            "select": "id,access_token,refresh_token,token_type,scope,"
+                      "expires_at,x_user_id,username",
+            "id": "eq.1",
+            "limit": "1"
+        }
+    ) or []
+    return rows[0] if rows else None
+
+
+def x_refresh_access_token(tokens):
+    refresh_token = tokens.get("refresh_token")
+    if not refresh_token:
+        raise RuntimeError("X refresh token unavailable; reconnect the account")
+
+    result = x_http_request(
+        X_TOKEN_URL, method="POST",
+        payload={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token
+        },
+        headers={"Authorization": x_basic_auth_header()}
+    )
+    if not result.get("refresh_token"):
+        result["refresh_token"] = refresh_token
+
+    user_data = x_get_user(result["access_token"])
+    x_save_tokens(result, user_data)
+    return x_get_saved_tokens()
+
+
+def x_get_valid_access_token():
+    tokens = x_get_saved_tokens()
+    if not tokens:
+        raise RuntimeError("X account is not connected")
+
+    expires_at = tokens.get("expires_at")
+    if expires_at:
+        try:
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expiry <= datetime.now(timezone.utc) + timedelta(minutes=2):
+                tokens = x_refresh_access_token(tokens)
+        except ValueError:
+            app.logger.warning("Could not parse X token expiry timestamp")
+
+    if not tokens:
+        raise RuntimeError("X token unavailable")
+    return tokens["access_token"]
+
+
+def x_connection_status():
+    if not X_CONFIGURED:
+        return {"configured": False, "connected": False}
+    try:
+        tokens = x_get_saved_tokens()
+        if not tokens:
+            return {"configured": True, "connected": False}
+        return {
+            "configured": True,
+            "connected": True,
+            "username": tokens.get("username", ""),
+            "user_id": tokens.get("x_user_id", "")
+        }
+    except Exception as error:
+        app.logger.warning("Could not check X status: %s", type(error).__name__)
+        return {"configured": True, "connected": False,
+                "error": type(error).__name__}
+
+
+# ============================================================
+# X PENDING POSTS / PUBLISHING
+# ============================================================
+
+def x_get_pending_post(platform, chat_id):
+    rows = supabase_request(
+        "GET", "x_pending_posts",
+        params={
+            "select": "id,post_text,created_at,status",
+            "platform": "eq." + str(platform),
+            "chat_id": "eq." + str(chat_id),
+            "status": "in.(pending,publishing)",
+            "order": "created_at.desc",
+            "limit": "1"
+        }
+    ) or []
+    return rows[0] if rows else None
+
+
+def x_save_pending_post(platform, chat_id, post_text):
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is not configured")
+    if x_get_pending_post(platform, chat_id):
+        raise RuntimeError("An active draft already exists")
+    supabase_request(
+        "POST", "x_pending_posts",
+        payload={
+            "platform": str(platform),
+            "chat_id": str(chat_id),
+            "post_text": str(post_text),
+            "status": "pending"
+        }
+    )
+
+
+def x_update_pending_post(post_id, status):
+    if status not in ("pending", "publishing", "published", "cancelled"):
+        raise ValueError("Invalid pending post status")
+    result = supabase_request(
+        "PATCH", "x_pending_posts",
+        params={"id": "eq." + str(post_id)},
+        payload={"status": status},
+        prefer="return=representation"
+    )
+    return result
+
+
+def x_publish_post(post_text):
+    if not X_CONFIGURED:
+        raise RuntimeError("X is not configured")
+    token = x_get_valid_access_token()
+    payload = json.dumps({"text": post_text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        X_API_BASE + "/tweets",
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            raw = response.read().decode("utf-8")
+            result = json.loads(raw) if raw else {}
+            return result.get("data") or {}
+    except HTTPError as error:
+        app.logger.warning("X publishing failed: HTTP %s", error.code)
+        raise RuntimeError("X publishing failed with status " + str(error.code)) from None
+    except (URLError, TimeoutError):
+        raise RuntimeError("X publishing network request failed") from None
+
+
+# ============================================================
+# GROQ / AI
+# ============================================================
+
+def get_client():
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is not configured")
+    return OpenAI(
+        api_key=GROQ_API_KEY,
+        base_url="https://api.groq.com/openai/v1",
+        timeout=45.0,
+        max_retries=0
+    )
+
+
+def is_rate_limit_error(error):
+    message = str(error).lower()
+    return "429" in message or "rate limit" in message or "tokens per minute" in message
+
+
+def get_wait_seconds(error):
+    match = re.search(r"try again in ([0-9.]+)s", str(error), re.I)
+    return min(max(float(match.group(1)) + 2, 5), 65) if match else 22
+
+
+
+def call_agent(client, agent, message, max_tokens=2500,
+               platform=None, chat_id=None):
+    if agent not in AGENTS:
+        raise ValueError("Unknown agent")
+
+    context = memory_context(platform, chat_id)
+    system_prompt = (
+        AGENTS[agent] +
+        "\n\nOpportunity AI memory and context:\n" +
+        (context or "No saved memory yet.") +
+        """
+Rules:
+Respond in the user's language.
+Give complete and useful answers.
+Use headings and lists when helpful.
+Never invent facts or claim external actions.
+Never execute financial transactions.
+
+Never publish without explicit approval.
+
+MEMORY PROPOSAL RULES:
+Identify important and lasting project facts, owner preferences,
+decisions, and operational rules that may be useful in future conversations.
+
+If a useful memory candidate exists, add this section at the end:
+
+📝 پیشنهاد برای حافظه (ذخیره نشده؛ نیازمند تأیید مالک):
+- [write the proposed memory here]
+
+If no useful memory candidate exists, do not add this section.
+
+Never claim that a memory was saved.
+Never write to Supabase or save shared memories automatically.
+Only the owner can approve a pending memory proposal with /approve_memory ID,
+or directly save text with /remember TEXT.
+
+"""
+    )
+
+    for attempt in range(2):
+        try:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": message}
+                ],
+                max_completion_tokens=max_tokens
+            )
+
+            if not response.choices:
+                raise RuntimeError("Groq returned no completion choices")
+
+            choice = response.choices[0]
+            answer = choice.message.content
+
+            if isinstance(answer, list):
+                answer = "".join(
+                    item.get("text", "")
+                    for item in answer
+                    if isinstance(item, dict)
+                )
+
+            if not isinstance(answer, str) or not answer.strip():
+                raise RuntimeError("Groq returned an empty answer")
+
+            if getattr(choice, "finish_reason", None) == "length":
+                app.logger.warning(
+                    "Agent response reached token limit: %s", agent
+                )
+
+            return answer.strip()
+
+        except Exception as error:
+            if is_rate_limit_error(error) and attempt == 0:
+                wait = get_wait_seconds(error)
+                app.logger.warning(
+                    "Groq rate limit; waiting %.1f seconds", wait
+                )
+                time.sleep(wait)
+                continue
+            raise
+
+    return ""
+
+
+
+def x_generate_post(topic, platform, chat_id):
+    instruction = f"""
+موضوع یا درخواست کاربر:
+{topic}
+
+یک پست حرفه‌ای برای شبکه اجتماعی X تولید کن.
+- متن طبیعی، جذاب و قابل انتشار باشد.
+- زبان پست متناسب با زبان درخواست کاربر باشد.
+- حداکثر 280 کاراکتر باشد.
+- از هشتگ زیاد استفاده نکن.
+- فقط متن نهایی پست را برگردان.
+- مقدمه و توضیح اضافه نکن.
+- آمار، خبر یا اطلاعات تأییدنشده اختراع نکن.
+- اگر اطلاعات روز لازم است و داده معتبر نداری، ادعای خبری مطرح نکن.
+"""
+    answer = call_agent(
+        get_client(), "Twitter AI", instruction, 500, platform, chat_id
+    )
+    answer = (answer or "").strip()
+    answer = re.sub(r"^```(?:text)?\s*|\s*```$", "", answer, flags=re.I).strip()
+    answer = answer.strip('"').strip("'").strip()
+
+    if not answer:
+        raise RuntimeError("AI returned an empty post")
+    if len(answer) > 280:
+        raise RuntimeError("Generated post is longer than 280 characters")
+    return answer
+
+
+def handle_xpost(chat_id, topic, platform, send, typing):
+    if not X_CONFIGURED:
+        send(chat_id, "⚠️ تنظیمات X یا Supabase کامل نیست.")
+        return
+    if not x_connection_status().get("connected"):
+        send(chat_id, "🔴 حساب X متصل نیست.\nابتدا /xconnect را اجرا کن.")
+        return
+    if not topic:
+        send(chat_id, "موضوع پست را بعد از دستور بنویس.\nمثال:\n/xpost هوش مصنوعی")
+        return
+
+    try:
+        existing = x_get_pending_post(platform, chat_id)
+        if existing:
+            if existing.get("status") == "publishing":
+                send(chat_id, "⏳ پیش‌نویس قبلی در حال انتشار است. فعلاً دوباره تلاش نکن.")
+            else:
+                send(chat_id, "⚠️ یک پیش‌نویس فعال داری. با /xapprove منتشر یا با /xcancel لغو کن.")
+            return
+
+        typing(chat_id)
+        post_text = x_generate_post(topic, platform, chat_id)
+        x_save_pending_post(platform, chat_id, post_text)
+        send(
+            chat_id,
+            "📝 پیش‌نویس آماده شد:\n\n" + post_text +
+            "\n\nبرای انتشار همین متن:\n/xapprove\n\nبرای لغو:\n/xcancel\n\n"
+            "⚠️ بدون دستور /xapprove هیچ پستی منتشر نمی‌شود."
+        )
+    except Exception as error:
+        app.logger.exception("X post generation failed")
+        send(chat_id, "❌ ساخت پیش‌نویس ناموفق بود.\nنوع خطا: " + type(error).__name__)
+
+
+def handle_xapprove(chat_id, platform, send, typing):
+    if not X_CONFIGURED:
+        send(chat_id, "⚠️ تنظیمات X کامل نیست.")
+        return
+
+    pending = x_get_pending_post(platform, chat_id)
+    if not pending:
+        send(chat_id, "📝 پیش‌نویس آماده انتشاری وجود ندارد. ابتدا /xpost را اجرا کن.")
+        return
+
+    try:
+        # Atomic claim: only one request can change pending -> publishing.
+        claimed = supabase_request(
+            "PATCH", "x_pending_posts",
+            params={
+                "id": "eq." + str(pending["id"]),
+                "status": "eq.pending"
+            },
+            payload={"status": "publishing"},
+            prefer="return=representation"
+        )
+        if not isinstance(claimed, list) or not claimed:
+            send(
+                chat_id,
+                "⚠️ این پیش‌نویس قبلاً در حال پردازش است یا وضعیتش تغییر کرده؛ "
+                "برای جلوگیری از انتشار تکراری دوباره تلاش نکن."
+            )
+            return
+
+        typing(chat_id)
+        result = x_publish_post(pending["post_text"])
+        tweet_id = result.get("id")
+        if not tweet_id:
+            raise RuntimeError("X did not return a post ID")
+
+        updated = x_update_pending_post(pending["id"], "published")
+        tokens = x_get_saved_tokens() or {}
+        username = tokens.get("username", "")
+        post_url = (
+            f"https://x.com/{username}/status/{tweet_id}"
+            if username else f"https://x.com/i/web/status/{tweet_id}"
+        )
+        send(chat_id, "✅ پست با موفقیت منتشر شد!\n\n" + post_url)
+
+    except Exception as error:
+        app.logger.exception("X post publishing failed")
+        send(
+            chat_id,
+            "❌ انتشار با خطا مواجه شد.\n"
+            "وضعیت پیش‌نویس برای جلوگیری از انتشار تکراری قفل باقی می‌ماند.\n"
+            "قبل از هر تلاش مجدد، حساب X را بررسی کن.\n"
+            "نوع خطا: " + type(error).__name__
+        )
+
+
+def handle_xcancel(chat_id, platform, send):
+    pending = x_get_pending_post(platform, chat_id)
+    if not pending:
+        send(chat_id, "پیش‌نویس فعالی برای لغو وجود ندارد.")
+        return
+    try:
+        cancelled = supabase_request(
+            "PATCH", "x_pending_posts",
+            params={
+                "id": "eq." + str(pending["id"]),
+                "status": "eq.pending"
+            },
+            payload={"status": "cancelled"},
+            prefer="return=representation"
+        )
+        if not isinstance(cancelled, list) or not cancelled:
+            send(chat_id, "⚠️ پیش‌نویس در حال انتشار است یا وضعیتش تغییر کرده؛ لغو ممکن نیست.")
+            return
+        send(chat_id, "🗑 پیش‌نویس با موفقیت لغو شد.")
+    except Exception as error:
+        app.logger.exception("Could not cancel X pending post")
+        send(chat_id, "❌ لغو پیش‌نویس ناموفق بود.\nنوع خطا: " + type(error).__name__)
+
+
+# ============================================================
+# X OAUTH CALLBACK
+# ============================================================
+
+@app.route("/x/callback", methods=["GET"])
+def x_callback():
+    if not X_CONFIGURED:
+        return "تنظیمات اتصال X کامل نیست.", 503
+
+    if request.args.get("error"):
+        return "اتصال حساب X لغو شد یا با خطا مواجه شد. به ربات برگرد و /xconnect را اجرا کن.", 400
+
+    code = request.args.get("code", "")
+    state = request.args.get("state", "")
+    if not code or not state or len(code) > 4096 or len(state) > 256:
+        return "درخواست نامعتبر است.", 400
+
+    try:
+        saved_state = x_get_oauth_state(state)
+        if not saved_state:
+            return "درخواست اتصال معتبر نیست یا منقضی شده است. دوباره /xconnect را اجرا کن.", 400
+
+        x_delete_oauth_state(state)
+        expiry = datetime.fromisoformat(saved_state["expires_at"].replace("Z", "+00:00"))
+        if expiry <= datetime.now(timezone.utc):
+            return "مهلت اتصال تمام شده است. دوباره /xconnect را اجرا کن.", 400
+
+        token_data = x_exchange_code(code, saved_state["code_verifier"])
+        if not token_data.get("access_token"):
+            raise RuntimeError("X did not return an access token")
+
+        user_data = x_get_user(token_data["access_token"])
+        x_save_tokens(token_data, user_data)
+        username = (user_data.get("data") or {}).get("username", "")
+
+        return (
+            "<html><meta charset='utf-8'><body style='font-family:sans-serif;"
+            "text-align:center;padding:40px;direction:rtl'>"
+            "<h2>✅ حساب X با موفقیت متصل شد</h2><p>نام کاربری: @"
+            + html.escape(str(username)) +
+            "</p><p>به ربات برگرد و دستور <b>/xstatus</b> را اجرا کن.</p>"
+            "</body></html>"
+        )
+    except Exception as error:
+        app.logger.exception("X OAuth callback failed")
+        return "اتصال حساب X ناموفق بود. نوع خطا: " + type(error).__name__, 500
+
+
+# ============================================================
+# AGENT SELECTION / ORCHESTRATOR
+# ============================================================
+
+def select_agents(message):
+    text = message.lower()
+    keywords = {
+        "Trading AI": ["طلا", "فارکس", "ترید", "معامله", "ارز", "کریپتو",
+                       "بیت کوین", "gold", "forex", "trading", "crypto"],
+        "News AI": ["خبر", "اخبار", "اقتصاد جهانی", "تحریم", "فدرال رزرو",
+                    "news", "economic"],
+        "Twitter AI": ["توییتر", "ایکس", "پست", "تولید محتوا",
+                       "شبکه اجتماعی", "twitter", "social media"],
+        "Marketing AI": ["بازاریابی", "تبلیغات", "مشتری", "جذب مشتری",
+                         "فروش", "marketing", "advertising", "customer"],
+        "Affiliate AI": ["افیلیت", "همکاری در فروش", "پورسانت",
+                         "لینک همکاری", "affiliate", "commission"],
+        "Developer AI": ["کدنویسی", "برنامه نویسی", "برنامه‌نویسی",
+                         "سرور", "باگ", "وب سایت", "ربات", "کد",
+                         "توسعه", "developer", "software", "server", "website", "code"],
+        "Business AI": ["کسب و کار", "کسب‌وکار", "درآمد", "سرمایه", "ایده",
+                        "بیزینس", "مشتری", "business", "revenue", "startup"]
+    }
+    selected = [
+        agent for agent, terms in keywords.items()
+        if any(term in text for term in terms)
+    ]
+    return (selected or ["Business AI", "Marketing AI"])[:MAX_ORCHESTRATED_AGENTS]
+
+
+def run_orchestrator(message, platform=None, chat_id=None):
+    client = get_client()
+    selected = select_agents(message)
+    results = {}
+
+    for agent in selected:
+        try:
+            results[agent] = call_agent(
+                client, agent, message, 400, platform, chat_id
+            ) or "پاسخ متنی دریافت نشد."
+        except Exception as error:
+            app.logger.exception("Agent %s failed", agent)
+            results[agent] = "خطا در دریافت پاسخ: " + type(error).__name__
+
+    prompt = f"""
+You are the Master AI of Opportunity AI.
+
+User request:
+{message}
+
+Selected agents:
+{json.dumps(selected, ensure_ascii=False)}
+
+Agent responses:
+{json.dumps(results, ensure_ascii=False)}
+
+Prepare a concise useful Persian report with:
+- Main findings
+- Agreements and disagreements
+- Risks
+- Practical recommendation
+- Missing information
+
+Do not invent facts or guarantee financial results.
+Do not claim external actions. Identify failed agents.
+"""
+    try:
+        final = call_agent(client, "Master AI", prompt, 600, platform, chat_id)
+        if not final:
+            raise RuntimeError("Empty Master response")
+    except Exception as error:
+        app.logger.exception("Master synthesis failed")
+        final = "گزارش نهایی Master AI تولید نشد. پاسخ ایجنت‌ها جداگانه آمده است. خطا: " + type(error).__name__
+
+    return {
+        "project": PROJECT,
+        "selected_agents": selected,
+        "selection_reason": "انتخاب ایجنت‌ها با سیستم داخلی برنامه انجام شد.",
+        "plan_source": "local_selection",
+        "agent_responses": results,
+        "final_answer": final,
+        "status": "success"
+    }
+
+
+# ============================================================
+# OWNER ACCESS CONTROL
+# ============================================================
+
+def is_authorized_message(message, platform):
+    if not PRIVATE_MODE:
+        return True
+
+    sender = message.get("from") or {}
+    sender_id = sender.get("id")
+    chat = message.get("chat") or {}
+    chat_type = chat.get("type")
+
+    if platform == "telegram":
+        allowed_id = OWNER_TELEGRAM_ID
+    elif platform == "bale":
+        allowed_id = OWNER_BALE_ID
+    else:
+        allowed_id = ""
+
+    if not allowed_id or sender_id is None:
+        app.logger.warning("Private mode: owner ID missing or sender unknown for %s", platform)
+        return False
+    if str(sender_id) != allowed_id:
+        return False
+    if chat_type and chat_type != "private":
+        return False
+    return True
+    
+def is_owner_message(message, platform):
+    sender = message.get("from") or {}
+    sender_id = sender.get("id")
+    chat = message.get("chat") or {}
+
+    if platform == "telegram":
+        owner_id = OWNER_TELEGRAM_ID
+    elif platform == "bale":
+        owner_id = OWNER_BALE_ID
+    else:
+        return False
+
+    if not owner_id or sender_id is None:
+        return False
+
+    if str(sender_id) != owner_id:
+        return False
+
+    if chat.get("type") and chat.get("type") != "private":
+        return False
+
+    return True
+
+# ============================================================
+# TELEGRAM API
+# ============================================================
+
+def telegram_api(method, payload):
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("Telegram token is missing")
+    return http_json(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+        method="POST", payload=payload, timeout=20
+    )
+
+
+def telegram_send_message(chat_id, text):
+    text = text or "پاسخی دریافت نشد."
+    for start in range(0, len(text), 3900):
+        telegram_api("sendMessage", {
+            "chat_id": chat_id,
+            "text": text[start:start + 3900]
+        })
+
+
+def telegram_typing(chat_id):
+    try:
+        telegram_api("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    except Exception:
+        app.logger.warning("Telegram typing indicator failed")
+
+
+TELEGRAM_COMMANDS = {
+    "/master": "Master AI",
+    "/business": "Business AI",
+    "/trading": "Trading AI",
+    "/news": "News AI",
+    "/twitter": "Twitter AI",
+    "/marketing": "Marketing AI",
+    "/affiliate": "Affiliate AI",
+    "/developer": "Developer AI"
+}
+
+
+def help_text(platform):
+    return """🤖 به Opportunity AI خوش آمدی!
+
+دستورات اصلی:
+/start - شروع
+/help - راهنما
+/agents - نمایش ایجنت‌ها
+/team - همکاری تیمی
+
+حافظه پروژه:
+/remember متن - ذخیره مستقیم در حافظه مشترک (فقط مالک)
+/memories - نمایش حافظه‌های ذخیره‌شده
+/proposals - نمایش پیشنهادهای حافظه (فقط مالک)
+/approve_memory شماره - تأیید و ذخیره پیشنهاد (فقط مالک)
+/reject_memory شماره - رد پیشنهاد حافظه (فقط مالک)
+
+اتصال و انتشار در X:
+/xconnect - اتصال حساب X
+/xstatus - بررسی اتصال X
+/xpost موضوع - ساخت پیش‌نویس پست
+/xapprove - تأیید و انتشار پست
+/xcancel - لغو پیش‌نویس
+
+ایجنت‌ها:
+/master /business /trading /news
+/twitter /marketing /affiliate /developer
+
+نمونه:
+/trading تحلیل وضعیت طلا را انجام بده
+/team برای جذب اولین مشتری برنامه بده
+/xpost درباره فرصت‌های هوش مصنوعی یک پست جذاب بنویس
+
+هیچ پستی بدون دستور صریح /xapprove منتشر نمی‌شود.
+"""
+
+
+# ============================================================
+# SHARED MESSAGE PROCESSOR
+# ============================================================
+
+def process_message(message, send, typing, platform):
+    chat_id = (message.get("chat") or {}).get("id")
+    incoming = message.get("text", "")
+
+    if chat_id is None or not isinstance(incoming, str):
+        return
+    if not is_authorized_message(message, platform):
+        sender = message.get("from") or {}
+        app.logger.warning(
+            "Unauthorized message blocked: platform=%s sender_id=%s",
+            platform, sender.get("id")
+        )
+        return
+
+    incoming = incoming.strip()
+    if not incoming:
+        return
+    if len(incoming) > MAX_MESSAGE_LENGTH:
+        send(chat_id, "پیام شما بیش از حد طولانی است. لطفاً کوتاه‌تر ارسال کنید.")
+        return
+
+    parts = incoming.split(maxsplit=1)
+    command = parts[0].split("@")[0].lower()
+    user_text = parts[1].strip() if len(parts) > 1 else ""
+
+    if command in ("/start", "/help"):
+        send(chat_id, help_text(platform))
+        return
+
+    if command == "/xconnect":
+        if not X_CONFIGURED:
+            send(chat_id, "⚠️ تنظیمات X یا Supabase کامل نیست.")
+            return
+        try:
+            typing(chat_id)
+            send(
+                chat_id,
+                "🔐 برای اتصال حساب X روی لینک زیر بزن:\n\n" +
+                x_create_authorization_url() +
+                "\n\nپس از تأیید دسترسی، به ربات برگرد و /xstatus را بفرست."
+            )
+        except Exception as error:
+            app.logger.exception("Could not create X authorization URL")
+            send(chat_id, "❌ ساخت لینک اتصال ناموفق بود.\nخطا: " + type(error).__name__)
+        return
+
+    if command == "/xstatus":
+        status = x_connection_status()
+        if not status.get("configured"):
+            send(chat_id, "⚠️ تنظیمات اتصال X کامل نیست.")
+        elif status.get("connected"):
+            send(
+                chat_id,
+                "✅ حساب X متصل است.\n\nنام کاربری: @" +
+                str(status.get("username", "")) +
+                "\nشناسه: " + str(status.get("user_id", ""))
+            )
+        else:
+            send(chat_id, "🔴 حساب X متصل نیست.\nبرای اتصال /xconnect را بفرست.")
+        return
+
+    if command == "/xpost":
+        handle_xpost(chat_id, user_text, platform, send, typing)
+        return
+
+    if command == "/xapprove":
+        handle_xapprove(chat_id, platform, send, typing)
+        return
+
+    if command == "/xcancel":
+        handle_xcancel(chat_id, platform, send)
+        return
+
+    if command == "/agents":
+        send(chat_id, "🤖 ایجنت‌های فعال:\n\n" + "\n".join("• " + name for name in AGENTS))
+        return
+
+    if command == "/remember":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه ذخیره دائمی در حافظه را دارد.")
+            return
+        if not user_text:
+            send(chat_id, "بعد از /remember متن موردنظر را بنویس.")
+            return
+        ok = save_shared_memory(user_text, "project", "User", 4)
+        send(chat_id, "✅ در حافظه مشترک ذخیره شد." if ok else
+             "⚠️ ذخیره انجام نشد. اتصال Supabase یا دسترسی جدول را بررسی کن.")
+        return
+
+    if command == "/memories":
+        memories = get_shared_memories(15)
+        if not memories:
+            send(chat_id, "🧠 هنوز حافظه مشترکی ذخیره نشده است.")
+        else:
+            send(chat_id, "🧠 حافظه‌های مشترک پروژه:\n\n" + "\n".join(
+                "• " + item.get("memory", "") for item in memories
+            ))
+        return
+
+    if command == "/proposals":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه مشاهده پیشنهادهای حافظه را دارد.")
+            return
+
+        proposals = get_memory_proposals(platform, chat_id)
+
+        if not proposals:
+            send(chat_id, "📝 هیچ پیشنهاد حافظه تأییدنشده‌ای وجود ندارد.")
+            return
+
+        output = "📝 پیشنهادهای حافظه در انتظار تأیید مالک:\n\n"
+
+        for item in proposals:
+            output += (
+                "شماره: " + str(item.get("id")) + "\n"
+                "ایجنت: " + str(item.get("agent")) + "\n"
+                "پیشنهاد: " + str(item.get("content")) + "\n"
+                "--------------------\n"
+            )
+
+        output += "\nبرای تأیید: /approve_memory شماره"
+        output += "\nبرای رد: /reject_memory شماره"
+
+        send(chat_id, output)
+        return
+
+    if command == "/approve_memory":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه تأیید پیشنهاد حافظه را دارد.")
+            return
+
+        if not user_text or not user_text.isdigit():
+            send(chat_id, "نحوه استفاده:\n/approve_memory شماره\nمثال:\n/approve_memory 1")
+            return
+
+        ok, result = approve_memory_proposal(
+            platform,
+            chat_id,
+            user_text
+        )
+
+        send(chat_id, ("✅ " if ok else "⚠️ ") + result)
+        return
+
+    if command == "/reject_memory":
+        if not is_owner_message(message, platform):
+            send(chat_id, "⛔ فقط مالک پروژه اجازه رد پیشنهاد حافظه را دارد.")
+            return
+
+        if not user_text or not user_text.isdigit():
+            send(chat_id, "نحوه استفاده:\n/reject_memory شماره\nمثال:\n/reject_memory 15")
+            return
+
+        ok, result = reject_memory_proposal(
+            platform,
+            chat_id,
+            user_text
+        )
+
+        send(chat_id, ("✅ " if ok else "⚠️ ") + result)
+        return
+    
+    if command == "/team":
+        if not user_text:
+            send(chat_id, "بعد از /team درخواستت را بنویس.")
+            return
+        typing(chat_id)
+        save_message(platform, chat_id, "User", "user", user_text)
+        result = run_orchestrator(user_text, platform, chat_id)
+        output = "📊 گزارش همکاری تیمی Opportunity AI\n\n"
+        for agent, raw_answer in result["agent_responses"].items():
+            answer, memory_proposal = extract_memory_proposal(raw_answer)
+            if memory_proposal:
+                proposal_id = save_memory_proposal(
+                    platform, chat_id, agent, memory_proposal
+                )
+                if proposal_id:
+                    app.logger.info(
+                        "Team memory proposal saved: platform=%s agent=%s id=%s",
+                        platform, agent, proposal_id
+                    )
+            output += f"👤 {agent}\n{answer}\n\n"
+            save_message(platform, chat_id, agent, "assistant", answer)
+
+        final_answer, final_proposal = extract_memory_proposal(
+            result["final_answer"]
+        )
+        if final_proposal:
+            proposal_id = save_memory_proposal(
+                platform, chat_id, "Master AI", final_proposal
+            )
+            if proposal_id:
+                app.logger.info(
+                    "Team master memory proposal saved: platform=%s id=%s",
+                    platform, proposal_id
+                )
+        output += "🧠 گزارش نهایی Master AI\n\n" + final_answer
+        save_message(platform, chat_id, "Master AI", "assistant", final_answer)
+        send(chat_id, output)
+        return
+
+    if command in TELEGRAM_COMMANDS:
+        if not user_text:
+            send(chat_id, "بعد از دستور، درخواستت را بنویس.\nمثال:\n" + command + " سلام")
+            return
+
+        typing(chat_id)
+        agent = TELEGRAM_COMMANDS[command]
+        save_message(platform, chat_id, "User", "user", user_text)
+
+        answer = call_agent(
+            get_client(), agent, user_text, 2500, platform, chat_id
+        )
+
+        answer, memory_proposal = extract_memory_proposal(answer)
+
+        if memory_proposal:
+            proposal_id = save_memory_proposal(
+                platform,
+                chat_id,
+                agent,
+                memory_proposal
+            )
+
+            if proposal_id:
+                app.logger.info(
+                    "Memory proposal saved: platform=%s agent=%s id=%s",
+                    platform,
+                    agent,
+                    proposal_id
+                )
+
+        save_message(platform, chat_id, agent, "assistant", answer)
+
+        send(
+            chat_id,
+            "🤖 " + agent + "\n\n" + (answer or "پاسخی دریافت نشد.")
+        )
+        return
+
+    typing(chat_id)
+    save_message(platform, chat_id, "User", "user", incoming)
+    answer = call_agent(get_client(), "Master AI", incoming, 2500, platform, chat_id)
+    answer, memory_proposal = extract_memory_proposal(answer)
+    if memory_proposal:
+        proposal_id = save_memory_proposal(
+            platform, chat_id, "Master AI", memory_proposal
+        )
+        if proposal_id:
+            app.logger.info(
+                "Master memory proposal saved: platform=%s id=%s",
+                platform, proposal_id
+            )
+    save_message(platform, chat_id, "Master AI", "assistant", answer)
+    send(chat_id, "🧠 Master AI\n\n" + (answer or "پاسخی دریافت نشد."))
+
+    
+# ============================================================
+# BALE API / WEBHOOK
+# ============================================================
+
+def bale_api(method, payload):
+    if not BALE_BOT_TOKEN:
+        raise RuntimeError("Bale token is missing")
+    result = http_json(
+        f"https://tapi.bale.ai/bot{BALE_BOT_TOKEN}/{method}",
+        method="POST", payload=payload, timeout=25
+    )
+    if not result.get("ok", False):
+        raise RuntimeError("Bale API returned an unsuccessful response")
+    return result
+
+
+def bale_send_message(chat_id, text):
+    text = text or "پاسخی دریافت نشد."
+    for start in range(0, len(text), 3500):
+        bale_api("sendMessage", {"chat_id": chat_id, "text": text[start:start + 3500]})
+
+
+def bale_typing(chat_id):
+    try:
+        bale_api("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    except Exception:
+        app.logger.warning("Bale typing indicator failed")
+
+
+def enqueue_bot_message(platform, message, update):
+    """Persist an incoming bot message before acknowledging its webhook."""
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is not configured; cannot queue bot message")
+
+    chat_id = (message.get("chat") or {}).get("id")
+    if chat_id is None:
+        raise RuntimeError("Incoming bot message has no chat id")
+
+    canonical = json.dumps(
+        update, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    request_key = platform + ":" + hashlib.sha256(
+        canonical.encode("utf-8")
+    ).hexdigest()
+
+    try:
+        supabase_request(
+            "POST",
+            "bot_message_queue",
+            payload={
+                "request_key": request_key,
+                "platform": platform,
+                "chat_id": str(chat_id),
+                "message": message,
+                "status": "pending"
+            }
+        )
+        return "queued"
+    except RuntimeError as error:
+        # A duplicate webhook delivery is already safely stored.
+        if "status 409" in str(error):
+            return "duplicate"
+        raise
+
+
+def process_queued_bot_message(job):
+    platform = str(job.get("platform") or "")
+    message = job.get("message")
+    if platform not in ("telegram", "bale") or not isinstance(message, dict):
+        raise RuntimeError("Queued message has invalid platform or message")
+
+    if platform == "telegram":
+        process_message(message, telegram_send_message, telegram_typing, "telegram")
+    else:
+        process_message(message, bale_send_message, bale_typing, "bale")
+
+
+BOT_QUEUE_STOP = threading.Event()
+BOT_QUEUE_START_LOCK = threading.Lock()
+BOT_QUEUE_THREAD = None
+BOT_QUEUE_MAX_ATTEMPTS = 3
+
+
+def bot_queue_worker():
+    """Sequential durable queue worker; database RPC claims jobs atomically."""
+    app.logger.info("Bot message queue worker started")
+    while not BOT_QUEUE_STOP.is_set():
+        try:
+            claimed = supabase_rpc("claim_bot_message")
+            if isinstance(claimed, dict):
+                jobs = [claimed]
+            elif isinstance(claimed, list):
+                jobs = claimed
+            else:
+                jobs = []
+
+            if not jobs:
+                BOT_QUEUE_STOP.wait(2)
+                continue
+
+            for job in jobs:
+                if not isinstance(job, dict) or job.get("id") is None:
+                    continue
+                job_id = job["id"]
+                try:
+                    process_queued_bot_message(job)
+                    supabase_request(
+                        "PATCH", "bot_message_queue",
+                        params={"id": "eq." + str(job_id)},
+                        payload={
+                            "status": "done",
+                            "last_error": None,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                            "updated_at": datetime.now(timezone.utc).isoformat()
+                        }
+                    )
+                    app.logger.info("Bot queue job completed: id=%s", job_id)
+                except Exception as error:
+                    app.logger.exception("Bot queue job failed: id=%s", job_id)
+                    attempts = int(job.get("attempts") or 1)
+                    next_status = "failed" if attempts >= BOT_QUEUE_MAX_ATTEMPTS else "pending"
+                    try:
+                        now = datetime.now(timezone.utc).isoformat()
+                        supabase_request(
+                            "PATCH", "bot_message_queue",
+                            params={"id": "eq." + str(job_id)},
+                            payload={
+                                "status": next_status,
+                                "last_error": type(error).__name__ + ": " + str(error)[:500],
+                                "locked_at": None,
+                                "updated_at": now,
+                                "finished_at": now if next_status == "failed" else None
+                            }
+                        )
+                    except Exception:
+                        app.logger.exception("Could not update failed bot queue job: id=%s", job_id)
+                    if next_status == "pending":
+                        BOT_QUEUE_STOP.wait(min(2 ** attempts, 10))
+        except Exception:
+            app.logger.exception("Bot queue worker loop failed")
+            BOT_QUEUE_STOP.wait(5)
+
+
+def start_bot_queue_worker():
+    global BOT_QUEUE_THREAD
+    if not SUPABASE_CONFIGURED:
+        app.logger.warning("Bot queue worker not started: Supabase is not configured")
+        return
+    with BOT_QUEUE_START_LOCK:
+        if BOT_QUEUE_THREAD is not None and BOT_QUEUE_THREAD.is_alive():
+            return
+        BOT_QUEUE_STOP.clear()
+        BOT_QUEUE_THREAD = threading.Thread(
+            target=bot_queue_worker,
+            name="bot-message-queue-worker",
+            daemon=True
+        )
+        BOT_QUEUE_THREAD.start()
+
+
+@app.route("/bale/webhook/<secret_path>", methods=["POST"])
+def bale_webhook(secret_path):
+    if not BALE_BOT_TOKEN or not BALE_WEBHOOK_PATH:
+        return jsonify({"error": "Bale is not configured"}), 503
+    if not secrets.compare_digest(secret_path, BALE_WEBHOOK_PATH):
+        return jsonify({"error": "Unauthorized"}), 403
+
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return jsonify({"ok": True}), 200
+
+    try:
+        result = enqueue_bot_message("bale", message, update)
+        return jsonify({"ok": True, "status": result}), 200
+    except Exception:
+        app.logger.exception("Could not enqueue Bale message")
+        # A non-2xx response lets the provider retry rather than losing the message.
+        return jsonify({"error": "Could not queue message"}), 503
+
+
+def register_bale_webhook():
+    if not BALE_BOT_TOKEN:
+        app.logger.info("Bale token not configured; webhook registration skipped")
+        return
+    try:
+        result = bale_api("setWebhook", {
+            "url": f"{PUBLIC_URL}/bale/webhook/{BALE_WEBHOOK_PATH}"
+        })
+        app.logger.info("Bale webhook registration result: %s", result.get("ok"))
+    except Exception as error:
+        app.logger.error("Bale webhook registration error: %s", type(error).__name__)
+
+
+# ============================================================
+# TELEGRAM WEBHOOK
+# ============================================================
+
+@app.route("/telegram/webhook", methods=["POST"])
+def telegram_webhook():
+    if not TELEGRAM_BOT_TOKEN:
+        return jsonify({"error": "Telegram is not configured"}), 503
+
+    received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not received or not secrets.compare_digest(received, TELEGRAM_WEBHOOK_SECRET):
+        return jsonify({"error": "Unauthorized"}), 403
+
+    update = request.get_json(silent=True)
+    message = update.get("message") if isinstance(update, dict) else None
+    if not isinstance(message, dict):
+        return jsonify({"ok": True}), 200
+
+    try:
+        result = enqueue_bot_message("telegram", message, update)
+        return jsonify({"ok": True, "status": result}), 200
+    except Exception:
+        app.logger.exception("Could not enqueue Telegram message")
+        # A non-2xx response asks Telegram to retry delivery.
+        return jsonify({"error": "Could not queue message"}), 503
+
+
+def register_telegram_webhook():
+    if not TELEGRAM_BOT_TOKEN:
+        app.logger.info("Telegram token not configured; webhook registration skipped")
+        return
+    try:
+        result = telegram_api("setWebhook", {
+            "url": PUBLIC_URL + "/telegram/webhook",
+            "secret_token": TELEGRAM_WEBHOOK_SECRET,
+            "allowed_updates": ["message"]
+        })
+        app.logger.info("Telegram webhook registration result: %s", result.get("ok"))
+    except Exception as error:
+        app.logger.error("Telegram webhook registration error: %s", type(error).__name__)
+
+
+# ============================================================
+# WEB APPLICATION / API ROUTES
+# ============================================================
+
+def private_api_blocked():
+    return PRIVATE_MODE
+
+
+def require_public_access(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if private_api_blocked():
+            return jsonify({
+                "error": "Private mode is enabled",
+                "message": "This service is currently private."
+            }), 403
+        return view(*args, **kwargs)
+    return wrapped
+
+
+@app.route("/", methods=["GET"])
+def home():
+    try:
+        return render_template("index.html")
+    except Exception:
+        return (
+            "<html><meta charset='utf-8'><body style='font-family:sans-serif;"
+            "direction:rtl;padding:30px'><h2>Opportunity AI</h2>"
+            "<p>سرویس فعال است.</p></body></html>"
+        )
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    x_status = x_connection_status()
+    return jsonify({
+        "status": "healthy",
+        "project": PROJECT,
+        "ai_provider": AI_PROVIDER,
+        "model": MODEL,
+        "private_mode": PRIVATE_MODE,
+        "telegram_configured": bool(TELEGRAM_BOT_TOKEN),
+        "bale_configured": bool(BALE_BOT_TOKEN),
+        "supabase_configured": SUPABASE_CONFIGURED,
+        "x_configured": X_CONFIGURED,
+        "x_connected": x_status.get("connected", False),
+        "time": datetime.now(timezone.utc).isoformat()
+    })
+
+
+@app.route("/memory/health", methods=["GET"])
+@require_public_access
+def memory_health():
+    if not SUPABASE_CONFIGURED:
+        return jsonify({"configured": False, "connected": False}), 503
+    try:
+        supabase_request("GET", "shared_memories",
+                         params={"select": "category", "limit": "1"})
+        return jsonify({"configured": True, "connected": True,
+                        "shared_memory_table": "available"})
+    except Exception as error:
+        app.logger.exception("Supabase connection error")
+        return jsonify({"configured": True, "connected": False,
+                        "error": type(error).__name__}), 503
+
+
+@app.route("/agents", methods=["GET"])
+@require_public_access
+def agents():
+    return jsonify({
+        "project": PROJECT,
+        "agents": list(AGENTS.keys()),
+        "count": len(AGENTS),
+        "status": "ONLINE"
+    })
+
+
+@app.route("/project", methods=["GET"])
+@require_public_access
+def project():
+    return jsonify({
+        "project": PROJECT,
+        "ai_provider": AI_PROVIDER,
+        "model": MODEL,
+        "agents": list(AGENTS.keys()),
+        "memory": load_project_memory(),
+        "status": "ONLINE"
+    })
+
+
+@app.route("/chat", methods=["POST"])
+@require_public_access
+def chat():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    agent = data.get("agent")
+    message = data.get("message")
+    if not isinstance(agent, str) or agent not in AGENTS:
+        return jsonify({"error": "Unknown agent",
+                        "available_agents": list(AGENTS)}), 400
+    if not isinstance(message, str) or not message.strip():
+        return jsonify({"error": "Message is required"}), 400
+
+    message = message.strip()
+    if len(message) > MAX_MESSAGE_LENGTH:
+        return jsonify({"error": "Message is too long"}), 400
+
+    try:
+        answer = call_agent(get_client(), agent, message, 700)
+        return jsonify({
+            "project": PROJECT,
+            "agent": agent,
+            "model": MODEL,
+            "reply": answer,
+            "status": "success"
+        })
+    except Exception:
+        app.logger.exception("Single agent request failed")
+        return jsonify({
+            "error": "AI service is temporarily unavailable",
+            "status": "error"
+        }), 500
+
+
+@app.route("/orchestrate", methods=["POST"])
+@require_public_access
+def orchestrate():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    message = data.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return jsonify({"error": "Message is required"}), 400
+
+    message = message.strip()
+    if len(message) > MAX_MESSAGE_LENGTH:
+        return jsonify({"error": "Message is too long"}), 400
+
+    try:
+        return jsonify(run_orchestrator(message)), 200
+    except Exception:
+        app.logger.exception("Orchestrator failed")
+        return jsonify({
+            "error": "Team AI service is temporarily unavailable",
+            "status": "error"
+        }), 500
+
+
+# ============================================================
+# XAUUSD 5-MINUTE PAPER PREDICTION / EVALUATION
+# ============================================================
+
+PREDICTION_CRON_SECRET = os.environ.get("PREDICTION_CRON_SECRET", "").strip()
+PREDICTION_TELEGRAM_CHAT_ID = os.environ.get(
+    "PREDICTION_TELEGRAM_CHAT_ID", OWNER_TELEGRAM_ID
+).strip()
+PREDICTION_BALE_CHAT_ID = os.environ.get(
+    "PREDICTION_BALE_CHAT_ID", OWNER_BALE_ID
+).strip()
+BIQUOTE_OHLC_URL = "https://biquote.io/api/XAUUSD/ohlc"
+PREDICTION_TABLE = "xauusd_predictions"
+# Prevent overlapping prediction cycles inside the same Render process.
+PREDICTION_CYCLE_LOCK = threading.Lock()
+
+
+def prediction_iso(value):
+    """Normalize timestamps to UTC ISO-8601 with a Z suffix."""
+    if isinstance(value, (int, float)):
+        # Biquote timestamps may be milliseconds or seconds.
+        stamp = float(value)
+        if stamp > 10_000_000_000:
+            stamp /= 1000.0
+        dt = datetime.fromtimestamp(stamp, tz=timezone.utc)
+    else:
+        raw = str(value).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def get_xauusd_closed_candles(limit=100):
+    url = BIQUOTE_OHLC_URL + "?" + urllib.parse.urlencode({
+        "interval": "5m", "limit": min(max(int(limit), 60), 200)
+    })
+    payload = http_json(url, timeout=20)
+    raw_bars = payload.get("bars") if isinstance(payload, dict) else None
+    if not isinstance(raw_bars, list):
+        raise RuntimeError("Biquote returned an invalid OHLC response")
+
+    bars = []
+    for item in raw_bars:
+        if not isinstance(item, dict) or item.get("isOpen") is True:
+            continue
+        try:
+            bars.append({
+                "open_time": prediction_iso(item.get("openTime")),
+                "open": float(item["open"]),
+                "high": float(item["high"]),
+                "low": float(item["low"]),
+                "close": float(item["close"]),
+                "volume": float(item.get("tickVolume") or item.get("volume") or 0)
+            })
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+
+    bars.sort(key=lambda x: x["open_time"])
+    # De-duplicate timestamps defensively.
+    unique = {bar["open_time"]: bar for bar in bars}
+    bars = [unique[key] for key in sorted(unique)]
+    if len(bars) < 55:
+        raise RuntimeError("Not enough closed XAUUSD candles for analysis")
+
+    latest_dt = datetime.fromisoformat(bars[-1]["open_time"].replace("Z", "+00:00"))
+    age = (datetime.now(timezone.utc) - latest_dt).total_seconds()
+    # The open time of the last closed M5 bar should normally be within 10 minutes.
+    if age > 900 or age < -120:
+        raise RuntimeError("Biquote XAUUSD candle data is stale or has an invalid timestamp")
+    return bars
+
+
+def ema(values, period):
+    if len(values) < period:
+        return None
+    alpha = 2.0 / (period + 1.0)
+    result = sum(values[:period]) / period
+    for value in values[period:]:
+        result = value * alpha + result * (1.0 - alpha)
+    return result
+
+
+def rsi(values, period=14):
+    if len(values) <= period:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(values)):
+        delta = values[i] - values[i - 1]
+        gains.append(max(delta, 0.0))
+        losses.append(max(-delta, 0.0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = ((avg_gain * (period - 1)) + gains[i]) / period
+        avg_loss = ((avg_loss * (period - 1)) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def atr(bars, period=14):
+    if len(bars) <= period:
+        return None
+    trs = []
+    for i in range(1, len(bars)):
+        cur, prev = bars[i], bars[i - 1]
+        trs.append(max(
+            cur["high"] - cur["low"],
+            abs(cur["high"] - prev["close"]),
+            abs(cur["low"] - prev["close"])
+        ))
+    value = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        value = ((value * (period - 1)) + tr) / period
+    return value
+
+
+def build_xauusd_features(bars):
+    closes = [b["close"] for b in bars]
+    last = bars[-1]
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    rsi14, atr14 = rsi(closes, 14), atr(bars, 14)
+    recent = bars[-20:]
+    candle_range = max(last["high"] - last["low"], 1e-9)
+    return {
+        "last_closed_candle_time_utc": last["open_time"],
+        "entry_price": last["close"],
+        "ema20": round(e20, 4) if e20 is not None else None,
+        "ema50": round(e50, 4) if e50 is not None else None,
+        "rsi14": round(rsi14, 2) if rsi14 is not None else None,
+        "atr14": round(atr14, 4) if atr14 is not None else None,
+        "last_candle_open": last["open"],
+        "last_candle_high": last["high"],
+        "last_candle_low": last["low"],
+        "last_candle_close": last["close"],
+        "last_candle_body_percent": round(
+            abs(last["close"] - last["open"]) / candle_range * 100, 2
+        ),
+        "recent_20_high": max(x["high"] for x in recent),
+        "recent_20_low": min(x["low"] for x in recent),
+        "close_change_5_bars": round(closes[-1] - closes[-6], 4),
+        "close_change_10_bars": round(closes[-1] - closes[-11], 4),
+        "ema_trend": (
+            "UP" if e20 is not None and e50 is not None and e20 > e50
+            else "DOWN" if e20 is not None and e50 is not None and e20 < e50
+            else "NEUTRAL"
+        )
+    }
+
+
+def make_xauusd_prediction(features):
+    """
+    Generate and validate XAUUSD prediction using Groq.
+    """
+
+    client = get_client()
+
+    if not isinstance(features, dict) or not features:
+        raise RuntimeError("Invalid XAUUSD features")
+
+    try:
+        features_json = json.dumps(
+            features,
+            ensure_ascii=False,
+            allow_nan=False
+        )
+    except (TypeError, ValueError):
+        raise RuntimeError("Invalid prediction features") from None
+
+    system_prompt = """
+You are Opportunity AI Trading AI.
+
+Analyze XAUUSD 5-minute closed-candle indicators.
+
+Predict the direction of the NEXT completed 5-minute candle
+relative to the latest closed candle's closing price.
+
+Return ONLY one valid JSON object.
+
+Required exact structure:
+{"direction":"UP","confidence":65,"rationale":"تحلیل کوتاه فارسی"}
+
+Rules:
+- direction: UP or DOWN only.
+- confidence: integer from 50 to 95.
+- rationale: Persian, maximum 450 characters.
+- No markdown.
+- No additional keys.
+- Never invent market data or news.
+- Never claim certainty.
+"""
+
+    last_error = None
+
+    for attempt in range(2):
+        try:
+            messages = [
+                {
+                    "role": "system",
+                    "content": system_prompt
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Analyze these indicators and return the "
+                        "required JSON prediction:\n"
+                        + features_json
+                    )
+                }
+            ]
+
+            if attempt == 1:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Return one complete valid JSON object only. "
+                        "Use exactly direction, confidence and rationale. "
+                        "Do not return an empty response."
+                    )
+                })
+
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                max_completion_tokens=1024,
+                temperature=0.1,
+                
+                response_format={"type": "json_object"}
+            )
+
+            if not response.choices:
+                raise ValueError("Groq returned no choices")
+
+            choice = response.choices[0]
+            message = choice.message
+            content = message.content
+
+            if not isinstance(content, str) or not content.strip():
+                finish_reason = getattr(
+                    choice,
+                    "finish_reason",
+                    None
+                )
+                refusal = getattr(message, "refusal", None)
+
+                raise ValueError(
+                    "Empty AI response: "
+                    f"finish_reason={finish_reason}, "
+                    f"refusal={bool(refusal)}"
+                )
+
+            content = content.strip()
+
+            if content.startswith("```"):
+                content = re.sub(
+                    r"^```(?:json)?\s*",
+                    "",
+                    content,
+                    flags=re.IGNORECASE
+                )
+                content = re.sub(
+                    r"\s*```$",
+                    "",
+                    content
+                )
+
+            start = content.find("{")
+            end = content.rfind("}")
+
+            if start == -1 or end <= start:
+                raise ValueError("No JSON object found")
+
+            data = json.loads(content[start:end + 1])
+
+            if not isinstance(data, dict):
+                raise ValueError("Response is not a JSON object")
+
+            required = {
+                "direction",
+                "confidence",
+                "rationale"
+            }
+
+            if set(data.keys()) != required:
+                raise ValueError("Invalid JSON fields")
+
+            direction = str(
+                data["direction"]
+            ).upper().strip()
+
+            if direction not in ("UP", "DOWN"):
+                raise ValueError("Invalid direction")
+
+            raw_confidence = data["confidence"]
+
+            if isinstance(raw_confidence, bool):
+                raise ValueError("Boolean confidence is invalid")
+
+            confidence = int(float(raw_confidence))
+
+            if not 50 <= confidence <= 95:
+                raise ValueError("Confidence outside allowed range")
+
+            rationale = str(
+                data["rationale"]
+            ).strip()
+
+            if not rationale:
+                raise ValueError("Empty rationale")
+
+            rationale = rationale[:450]
+
+            app.logger.info(
+                "XAUUSD prediction successful: "
+                "direction=%s confidence=%s",
+                direction,
+                confidence
+            )
+
+            return direction, confidence, rationale
+
+        except Exception as error:
+            last_error = error
+
+            app.logger.warning(
+                "XAUUSD prediction attempt %s failed: "
+                "error_type=%s details=%s",
+                attempt + 1,
+                type(error).__name__,
+                str(error)[:200]
+            )
+
+    app.logger.error(
+        "XAUUSD prediction failed after retries: %s: %s",
+        type(last_error).__name__ if last_error else "UnknownError",
+        str(last_error)[:300] if last_error else "Unknown"
+    )
+
+    raise RuntimeError(
+        "XAUUSD prediction failed after two attempts"
+    ) from None
+
+    
+
+
+
+def get_prediction_for_candle(candle_open_time):
+    """
+    Return the already-saved prediction for one five-minute candle.
+    A database read error must raise; treating it as "not found" could
+    create duplicate predictions when Supabase is temporarily unavailable.
+    """
+    normalized_time = prediction_iso(candle_open_time)
+    rows = supabase_request(
+        "GET",
+        PREDICTION_TABLE,
+        params={
+            "select": "id,candle_open_time,predicted_side,confidence,result",
+            "candle_open_time": "eq." + normalized_time,
+            "limit": "2"
+        }
+    )
+
+    if not isinstance(rows, list):
+        raise RuntimeError("Supabase returned an invalid prediction lookup")
+
+    if len(rows) > 1:
+        raise RuntimeError(
+            "Duplicate predictions already exist for candle " + normalized_time
+        )
+
+    return rows[0] if rows else None
+
+
+def save_xauusd_prediction(candle, direction, confidence, rationale):
+    candle_dt = datetime.fromisoformat(candle["open_time"].replace("Z", "+00:00"))
+    prediction_time = datetime.now(timezone.utc)
+    # A five-minute candle opens at candle_dt; the next candle closes at +10m.
+    evaluation_time = candle_dt + timedelta(minutes=10)
+    payload = {
+        "candle_open_time": candle["open_time"],
+        "prediction_time": prediction_time.isoformat().replace("+00:00", "Z"),
+        "evaluation_time": evaluation_time.isoformat().replace("+00:00", "Z"),
+        "entry_price": candle["close"],
+        "predicted_side": direction,
+        "confidence": confidence,
+        "analysis": rationale,
+        "created_at": prediction_time.isoformat().replace("+00:00", "Z")
+    }
+    return supabase_request(
+        "POST", PREDICTION_TABLE, payload=payload,
+        prefer="return=representation"
+    )
+
+
+def evaluate_matured_xauusd_predictions(bars):
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    pending = supabase_request("GET", PREDICTION_TABLE, params={
+        "select": "id,candle_open_time,evaluation_time,entry_price,predicted_side",
+        "result": "is.null",
+        "evaluation_time": "lte." + now,
+        "order": "evaluation_time.asc",
+        "limit": "20"
+    })
+    if not isinstance(pending, list):
+        return []
+
+    by_open = {b["open_time"]: b for b in bars}
+    evaluated = []
+    for item in pending:
+        try:
+            source_dt = datetime.fromisoformat(item["candle_open_time"].replace("Z", "+00:00"))
+            target_time = prediction_iso(source_dt + timedelta(minutes=5))
+            target = by_open.get(target_time)
+            if target is None:
+                continue
+            entry = float(item["entry_price"])
+            exit_price = float(target["close"])
+            side = str(item["predicted_side"]).upper()
+            result = "DRAW" if abs(exit_price - entry) < 0.000001 else (
+                "CORRECT" if ((side == "UP" and exit_price > entry) or
+                              (side == "DOWN" and exit_price < entry)) else "WRONG"
+            )
+            patch = supabase_request("PATCH", PREDICTION_TABLE, params={
+                "id": "eq." + str(item["id"]),
+                "result": "is.null"
+            }, payload={
+                "exit_price": exit_price,
+                "result": result,
+                "evaluated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            }, prefer="return=representation")
+            if isinstance(patch, list) and patch:
+                evaluated.append({"side": side, "result": result,
+                                  "entry": entry, "exit": exit_price})
+        except Exception:
+            app.logger.exception("Could not evaluate XAUUSD prediction id=%s", item.get("id"))
+    return evaluated
+
+
+def get_xauusd_prediction_stats():
+    rows = supabase_request("GET", PREDICTION_TABLE, params={
+        "select": "result,predicted_side,confidence",
+        "result": "not.is.null",
+        "order": "evaluated_at.desc",
+        "limit": "100"
+    })
+    rows = rows if isinstance(rows, list) else []
+    correct = sum(1 for x in rows if x.get("result") == "CORRECT")
+    wrong = sum(1 for x in rows if x.get("result") == "WRONG")
+    draws = sum(1 for x in rows if x.get("result") == "DRAW")
+    decisive = correct + wrong
+    accuracy = (correct / decisive * 100) if decisive else 0.0
+    return {
+        "sample": len(rows), "correct": correct, "wrong": wrong,
+        "draws": draws, "accuracy": accuracy
+    }
+
+
+def send_prediction_report(text):
+    errors = []
+    if PREDICTION_TELEGRAM_CHAT_ID and TELEGRAM_BOT_TOKEN:
+        try:
+            telegram_send_message(PREDICTION_TELEGRAM_CHAT_ID, text)
+        except Exception as error:
+            app.logger.exception("XAUUSD report could not be sent to Telegram")
+            errors.append("Telegram")
+    else:
+        errors.append("Telegram destination/token not configured")
+
+    if PREDICTION_BALE_CHAT_ID and BALE_BOT_TOKEN:
+        try:
+            bale_send_message(PREDICTION_BALE_CHAT_ID, text)
+        except Exception as error:
+            app.logger.exception("XAUUSD report could not be sent to Bale")
+            errors.append("Bale")
+    else:
+        errors.append("Bale destination/token not configured")
+    return errors
+
+
+def run_xauusd_prediction_cycle():
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is not configured")
+    bars = get_xauusd_closed_candles(100)
+    latest = bars[-1]
+
+    evaluated = evaluate_matured_xauusd_predictions(bars)
+    existing = get_prediction_for_candle(latest["open_time"])
+    created = False
+    if existing is None:
+        features = build_xauusd_features(bars)
+        direction, confidence, rationale = make_xauusd_prediction(features)
+        try:
+            save_xauusd_prediction(latest, direction, confidence, rationale)
+            created = True
+        except RuntimeError as error:
+            # A concurrent cron request may have inserted this same candle.
+            if "status 409" not in str(error):
+                raise
+            existing = get_prediction_for_candle(latest["open_time"])
+            if existing is None:
+                raise
+            direction = str(existing.get("predicted_side", direction)).upper()
+            confidence = 0
+            rationale = "برای این کندل پیش‌بینی قبلاً ثبت شده است."
+    else:
+        direction = str(existing.get("predicted_side", "")).upper()
+        confidence = 0
+        rationale = "برای این کندل قبلاً پیش‌بینی ثبت شده؛ پیش‌بینی تکراری ساخته نشد."
+
+    stats = get_xauusd_prediction_stats()
+    entry_price = latest["close"]
+    report = (
+        "🟡 Opportunity AI | آزمایش پیش‌بینی طلا\n"
+        "نماد: XAUUSD | تایم‌فریم: 5 دقیقه\n"
+        f"زمان کندل بسته‌شده (UTC): {latest['open_time']}\n"
+        f"قیمت مبنا: {entry_price:.3f}\n"
+        f"پیش‌بینی کندل بعدی: {'🟢 صعودی (UP)' if direction == 'UP' else '🔴 نزولی (DOWN)' if direction == 'DOWN' else 'نامشخص'}\n"
+        + (f"اطمینان مدل: {confidence}%\n" if confidence else "")
+        + f"تحلیل: {rationale}\n"
+        + ("وضعیت: پیش‌بینی جدید ثبت شد.\n" if created else "وضعیت: پیش‌بینی این کندل از قبل ثبت شده بود.\n")
+        + "\n📊 آمار ۱۰۰ نتیجه ارزیابی‌شده اخیر:\n"
+        f"درست: {stats['correct']} | غلط: {stats['wrong']} | مساوی: {stats['draws']}\n"
+        f"دقت: {stats['accuracy']:.2f}% از {stats['correct'] + stats['wrong']} نتیجه غیرمساوی"
+    )
+    if evaluated:
+        last = evaluated[-1]
+        report += (
+            "\n\nنتیجه پیش‌بینی قبلی: "
+            + ("✅ درست" if last["result"] == "CORRECT" else
+               "❌ غلط" if last["result"] == "WRONG" else "➖ مساوی")
+            + f" | ورود {last['entry']:.3f} → خروج {last['exit']:.3f}"
+        )
+    # Avoid duplicate messages if an external scheduler retries the same candle.
+    errors = send_prediction_report(report) if (created or evaluated) else []
+    return {
+        "status": "success", "symbol": "XAUUSD", "timeframe": "5m",
+        "candle_open_time": latest["open_time"], "prediction": direction,
+        "created": created, "evaluated_count": len(evaluated),
+        "stats": stats, "notification_errors": errors
+    }
+
+
+@app.route("/internal/prediction-cycle", methods=["POST"])
+def internal_prediction_cycle():
+    if not PREDICTION_CRON_SECRET:
+        return jsonify({"error": "PREDICTION_CRON_SECRET is not configured"}), 503
+    supplied = request.headers.get("X-Cron-Secret", "")
+    if not secrets.compare_digest(supplied, PREDICTION_CRON_SECRET):
+        return jsonify({"error": "Unauthorized"}), 401
+    # Cron providers can retry or overlap requests. Never run two cycles
+    # simultaneously in this process; the database unique index is the
+    # second line of defence for duplicate candle predictions.
+    if not PREDICTION_CYCLE_LOCK.acquire(blocking=False):
+        return jsonify({"status": "busy", "message": "Prediction cycle already running"}), 409
+    try:
+        result = run_xauusd_prediction_cycle()
+        return jsonify(result), 200
+    except Exception as error:
+        app.logger.exception("XAUUSD prediction cycle failed")
+        # Do not expose secrets or upstream response bodies.
+        return jsonify({"status": "error", "error": type(error).__name__}), 500
+    finally:
+        PREDICTION_CYCLE_LOCK.release()
+
+
+@app.route("/prediction/health", methods=["GET"])
+def prediction_health():
+    return jsonify({
+        "configured": bool(PREDICTION_CRON_SECRET and SUPABASE_CONFIGURED),
+        "supabase_configured": SUPABASE_CONFIGURED,
+        "biquote_source": "Biquote public OHLC",
+        "symbol": "XAUUSD",
+        "timeframe": "5m",
+        "telegram_destination_configured": bool(PREDICTION_TELEGRAM_CHAT_ID and TELEGRAM_BOT_TOKEN),
+        "bale_destination_configured": bool(PREDICTION_BALE_CHAT_ID and BALE_BOT_TOKEN),
+        "scheduler": "external cron required; no in-process scheduler"
+    })
+
+
+# ============================================================
+# STARTUP
+# ============================================================
+
+def startup():
+    register_telegram_webhook()
+    register_bale_webhook()
+    start_bot_queue_worker()
+
+
+startup()
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
+    )
