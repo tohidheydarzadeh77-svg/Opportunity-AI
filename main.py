@@ -2067,6 +2067,12 @@ def help_text(platform):
 /xapprove - تأیید و انتشار پست
 /xcancel - لغو پیش‌نویس
 
+بازاریابی کانال فرصت نما (فقط مالک):
+/marketing_status - وضعیت سیستم بازاریابی
+/marketing_pending - پست‌های حساس در انتظار تأیید
+/marketing_approve ID - تأیید و انتشار پست حساس
+/marketing_reject ID - رد پست حساس
+
 ایجنت‌ها:
 /master /business /trading /news
 /twitter /marketing /affiliate /developer
@@ -2114,7 +2120,9 @@ def process_message(message, send, typing, platform):
     owner_only_commands = {
         "/xconnect", "/xstatus", "/xpost", "/xapprove", "/xcancel",
         "/remember", "/memories", "/proposals", "/team",
-        "/approve_memory", "/reject_memory"
+        "/approve_memory", "/reject_memory",
+        "/marketing_status", "/marketing_pending",
+        "/marketing_approve", "/marketing_reject"
     }
     if command in owner_only_commands and not is_owner_message(message, platform):
         send(chat_id, "⛔ این دستور فقط برای مالک Opportunity AI فعال است.")
@@ -2170,6 +2178,46 @@ def process_message(message, send, typing, platform):
 
     if command == "/xcancel":
         handle_xcancel(chat_id, platform, send)
+        return
+
+    if command == "/marketing_status":
+        send(chat_id, marketing_status_text())
+        return
+
+    if command == "/marketing_pending":
+        try:
+            rows = marketing_list_pending()
+            if not rows:
+                send(chat_id, "✅ پست حساسی در انتظار تأیید نیست.")
+            else:
+                lines = ["📝 پست‌های حساس در انتظار تأیید:"]
+                for row in rows[:10]:
+                    lines.append(
+                        f"\nشناسه: {row.get('id')} | دسته: {row.get('category')}\n"
+                        + str(row.get('content') or '')[:900]
+                        + "\nبرای انتشار: /marketing_approve " + str(row.get('id'))
+                        + "\nبرای رد: /marketing_reject " + str(row.get('id'))
+                    )
+                send(chat_id, "\n".join(lines))
+        except Exception as error:
+            app.logger.exception("Could not list marketing approvals")
+            send(chat_id, "❌ دریافت فهرست ناموفق بود: " + type(error).__name__)
+        return
+
+    if command in ("/marketing_approve", "/marketing_reject"):
+        if not user_text or not user_text.isdigit():
+            send(chat_id, "شناسه عددی پست را وارد کن؛ مثال: /marketing_approve 12")
+            return
+        try:
+            if command == "/marketing_approve":
+                result = marketing_approve_and_publish(user_text)
+                send(chat_id, result)
+            else:
+                marketing_reject(user_text)
+                send(chat_id, "🗑️ پست با موفقیت رد شد و منتشر نخواهد شد.")
+        except Exception as error:
+            app.logger.exception("Marketing approval command failed")
+            send(chat_id, "❌ عملیات انجام نشد: " + type(error).__name__)
         return
 
     if command == "/agents":
@@ -3503,42 +3551,35 @@ def prediction_health():
 
 
 # ============================================================
-# STARTUP
+# OPPORTUNITY NAMA - BILINGUAL CONTENT & MARKETING ENGINE
 # ============================================================
+# Runs on the existing Flask service. A free external scheduler should POST
+# /internal/marketing-cycle; no in-process scheduler or paid worker is needed.
 
-_STARTUP_LOCK = threading.Lock()
-_STARTUP_DONE = False
+MARKETING_CHANNEL_ID = os.environ.get("BALE_CHANNEL_ID", "@ForsatNama360").strip()
+MARKETING_CRON_SECRET = os.environ.get("MARKETING_CRON_SECRET", "").strip()
+MARKETING_ENABLED = env_bool("MARKETING_ENABLED", True)
+MARKETING_MAX_ITEMS = env_int("MARKETING_MAX_ITEMS_PER_CYCLE", 12, 1, 30)
+MARKETING_MIN_SOURCE_ITEMS = env_int("MARKETING_MIN_SOURCE_ITEMS", 2, 1, 5)
+MARKETING_MIN_PUBLISHERS = env_int("MARKETING_MIN_PUBLISHERS", 2, 1, 5)
+MARKETING_TRUSTED_DOMAINS = tuple(
+    x.strip().lower().lstrip(".") for x in os.environ.get(
+        "MARKETING_TRUSTED_DOMAINS",
+        "reuters.com;apnews.com;bbc.com;cnbc.com;ft.com;wsj.com;investing.com;marketwatch.com;forexfactory.com;imf.org;worldbank.org;federalreserve.gov;ecb.europa.eu;bls.gov;bea.gov;irna.ir;isna.ir;mehrnews.com;tasnimnews.com;donyay-e-eqtesad.com;donya-e-eqtesad.com;tejaratnews.com;eghtesadnews.com;eghtesadonline.com;khabaronline.ir;asriran.com;zoomit.ir;digiato.com"
+    ).split(";") if x.strip()
+)
+MARKETING_HTTP_TIMEOUT = env_int("MARKETING_HTTP_TIMEOUT", 12, 5, 30)
+MARKETING_LOCK = threading.Lock()
+MARKETING_CATEGORIES = (
+    "اقتصاد و اخبار", "طلا و فارکس", "تقویم اقتصادی", "آموزش معامله‌گری",
+    "هوش مصنوعی", "کسب‌وکار و درآمد", "تعامل با مخاطب"
+)
 
-
-def startup():
-    global _STARTUP_DONE
-    with _STARTUP_LOCK:
-        if _STARTUP_DONE:
-            return
-        _STARTUP_DONE = True
-    if PRIVATE_MODE:
-        if not OWNER_TELEGRAM_ID:
-            app.logger.error("PRIVATE_MODE is enabled but OWNER_TELEGRAM_ID is missing; Telegram messages will be blocked")
-        if not OWNER_BALE_ID:
-            app.logger.error("PRIVATE_MODE is enabled but OWNER_BALE_ID is missing; Bale messages will be blocked")
-    if not GROQ_API_KEY:
-        app.logger.warning("GROQ_API_KEY is missing; AI requests will not work")
-    if not SUPABASE_CONFIGURED:
-        app.logger.warning("Supabase is not configured; durable queue and shared memory are unavailable")
-    elif SUPABASE_SECRET_KEY.startswith("sb_publishable_"):
-        app.logger.warning("A Supabase publishable key is configured server-side; use a server secret/service-role key with least-privilege policies")
-    if SUPABASE_CONFIGURED:
-        backup_project_memory_hash()
-        cleanup_stale_bot_queue_jobs(force=True)
-    register_telegram_webhook()
-    register_bale_webhook()
-    start_bot_queue_worker()
-
-
-startup()
-
-if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000))
-    )
+# Google News RSS is used as a discovery index, not as the ultimate authority.
+# Original publisher/domain and article URL are retained in every generated post.
+MARKETING_RSS_FEEDS = [
+    ("en", "https://news.google.com/rss/search?q=gold+forex+economy+when:1d&hl=en-US&gl=US&ceid=US:en"),
+    ("en", "https://news.google.com/rss/search?q=central+bank+inflation+interest+rates+when:1d&hl=en-US&gl=US&ceid=US:en"),
+    ("en", "https://news.google.com/rss/search?q=artificial+intelligence+business+technology+when:2d&hl=en-US&gl=US&ceid=US:en"),
+    ("fa", "https://news.google.com/rss/search?q=%D8%B7%D9%84%D8%A7+%D8%A7%D8%B1%D8%B2+%D8%A7%D9%82%D8%AA%D8%B5%D8%A7%D8%AF&hl=fa&gl=IR&ceid=IR:fa"),
+    ("fa", "https://news.google.com/rss/search?q=%D9%
