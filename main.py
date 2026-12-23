@@ -17,6 +17,7 @@ from email.utils import parsedate_to_datetime
 
 from urllib.error import HTTPError, URLError
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from functools import wraps
 
 from flask import Flask, jsonify, request, render_template
@@ -2073,6 +2074,9 @@ def help_text(platform):
 /marketing_approve ID - تأیید و انتشار پست حساس
 /marketing_reject ID - رد پست حساس
 
+گزارش قیمت بازارها (فقط مالک):
+/market_prices_status - وضعیت گزارش ساعتی قیمت‌ها
+
 ایجنت‌ها:
 /master /business /trading /news
 /twitter /marketing /affiliate /developer
@@ -2122,7 +2126,8 @@ def process_message(message, send, typing, platform):
         "/remember", "/memories", "/proposals", "/team",
         "/approve_memory", "/reject_memory",
         "/marketing_status", "/marketing_pending",
-        "/marketing_approve", "/marketing_reject"
+        "/marketing_approve", "/marketing_reject",
+        "/market_prices_status"
     }
     if command in owner_only_commands and not is_owner_message(message, platform):
         send(chat_id, "⛔ این دستور فقط برای مالک Opportunity AI فعال است.")
@@ -2182,6 +2187,18 @@ def process_message(message, send, typing, platform):
 
     if command == "/marketing_status":
         send(chat_id, marketing_status_text())
+        return
+
+    if command == "/market_prices_status":
+        send(chat_id, (
+            "📊 وضعیت گزارش ساعتی قیمت‌ها\n"
+            f"فعال: {'بله' if MARKET_PRICES_ENABLED else 'خیر'}\n"
+            f"کانال: {MARKET_PRICES_CHANNEL_ID or 'تنظیم نشده'}\n"
+            f"منبع: NerkhAra\n"
+            f"Supabase: {'تنظیم شده' if SUPABASE_CONFIGURED else 'تنظیم نشده'}\n"
+            f"رمز کرون: {'تنظیم شده' if MARKET_PRICES_CRON_SECRET else 'تنظیم نشده'}\n"
+            "زمان: هر ساعت از ۷ صبح تا ۱۲ شب به وقت تهران"
+        ))
         return
 
     if command == "/marketing_pending":
@@ -3975,6 +3992,250 @@ def marketing_health():
         "source_languages": ["fa", "en"],
         "scheduler": "external cron required; no in-process scheduler",
         "approval_required_for_sensitive_content": True
+    })
+
+
+# ============================================================
+# HOURLY OPPORTUNITY NAMA MARKET PRICES
+# ============================================================
+# Public JSON feed: NerkhAra (Iran free-market rates, local gold/silver,
+# global metals and crypto). Source timestamps are checked per instrument.
+MARKET_PRICES_ENABLED = env_bool("MARKET_PRICES_ENABLED", True)
+MARKET_PRICES_CHANNEL_ID = os.environ.get("MARKET_PRICES_CHANNEL_ID", MARKETING_CHANNEL_ID).strip()
+MARKET_PRICES_CRON_SECRET = os.environ.get("MARKET_PRICES_CRON_SECRET", "").strip()
+MARKET_PRICES_API_URL = os.environ.get("MARKET_PRICES_API_URL", "https://nerkhara.com/api/v1/latest.json").strip()
+MARKET_PRICES_MAX_AGE_SECONDS = env_int("MARKET_PRICES_MAX_AGE_SECONDS", 2700, 300, 7200)
+MARKET_PRICES_LOCK = threading.Lock()
+MARKET_PRICES_TZ = ZoneInfo("Asia/Tehran")
+MARKET_PRICES_TABLE = "opportunity_market_price_reports"
+MARKET_PRICE_LABELS = {
+    "usd": "دلار آزاد", "eur": "یورو", "gbp": "پوند",
+    "aed": "درهم امارات", "try": "لیر ترکیه", "cny": "یوان چین",
+    "cad": "دلار کانادا", "chf": "فرانک سوئیس", "jpy": "ین ژاپن",
+    "gold-18k": "طلای ۱۸ عیار (هر گرم)", "gold-24k": "طلای ۲۴ عیار (هر گرم)",
+    "gold-mesghal": "مثقال طلای آب‌شده", "silver-999": "نقره ۹۹۹ (هر گرم)",
+    "xau": "اونس جهانی طلا", "xag": "اونس جهانی نقره",
+    "xpt": "اونس جهانی پلاتین", "xpd": "اونس جهانی پالادیوم",
+    "btc": "بیت‌کوین", "eth": "اتریوم", "usdt": "تتر", "sol": "سولانا",
+    "xrp": "ریپل", "bnb": "بایننس‌کوین", "doge": "دوج‌کوین",
+}
+
+
+def _market_parse_utc(value):
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("Missing source timestamp")
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _market_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def market_fetch_snapshot():
+    payload = http_json(MARKET_PRICES_API_URL, timeout=20)
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise RuntimeError("Market price provider returned an invalid response")
+    generated = _market_parse_utc(payload.get("generated_utc"))
+    now = datetime.now(timezone.utc)
+    accepted, rejected = {}, {}
+    for item in payload["items"]:
+        if not isinstance(item, dict):
+            continue
+        rate_id = str(item.get("id") or "").strip()
+        if rate_id not in MARKET_PRICE_LABELS:
+            continue
+        price = _market_number(item.get("price"))
+        try:
+            updated = _market_parse_utc(item.get("updated_utc") or payload.get("generated_utc"))
+        except (TypeError, ValueError, OverflowError):
+            rejected[rate_id] = "missing_timestamp"
+            continue
+        age = (now - updated).total_seconds()
+        if item.get("stale") is True or age < -300 or age > MARKET_PRICES_MAX_AGE_SECONDS:
+            rejected[rate_id] = "stale"
+            continue
+        if price is None:
+            rejected[rate_id] = "invalid_price"
+            continue
+        unit = str(item.get("unit") or "").upper()
+        if unit not in ("IRT", "USD", "USDT"):
+            rejected[rate_id] = "unknown_unit"
+            continue
+        accepted[rate_id] = {
+            "price": price, "unit": unit,
+            "updated_utc": updated.isoformat().replace("+00:00", "Z"),
+            "source": "NerkhAra", "source_count": int(item.get("sources") or 0),
+            "change_24h_pct": item.get("change_pct"),
+            "price_irt": _market_number(item.get("price_irt")),
+            "method": str(item.get("method") or ""),
+        }
+    if "usd" not in accepted:
+        raise RuntimeError("Fresh Tehran free-market USD rate is unavailable")
+    return {
+        "generated_utc": generated.isoformat().replace("+00:00", "Z"),
+        "prices": accepted, "rejected": rejected,
+    }
+
+
+def _market_fmt(value, decimals=0):
+    return "ناموجود" if value is None else f"{value:,.{decimals}f}" if decimals else f"{value:,.0f}"
+
+
+def _market_change_line(current, previous):
+    if not isinstance(previous, dict):
+        return "تغییر یک‌ساعته: داده مقایسه‌ای موجود نیست"
+    old = _market_number(previous.get("price"))
+    if old is None or str(previous.get("unit") or "") != current.get("unit"):
+        return "تغییر یک‌ساعته: داده مقایسه‌ای موجود نیست"
+    delta = current["price"] - old
+    pct = delta / old * 100
+    arrow = "🔺" if delta > 0 else "🔻" if delta < 0 else "➖"
+    return f"{arrow} تغییر از گزارش قبل: {_market_fmt(abs(delta), 2)} {current['unit']} ({pct:+.2f}٪)"
+
+
+def market_build_report(snapshot, previous_row=None):
+    prices = snapshot["prices"]
+    previous = previous_row.get("prices", {}) if isinstance(previous_row, dict) else {}
+    lines = ["📊 فرصت نما | گزارش ساعتی بازارها", "━━━━━━━━━━━━━━━━━━", "🇮🇷 بازار ایران (تومان)"]
+    local_ids = ("usd", "eur", "gbp", "aed", "try", "cny", "cad", "chf", "jpy",
+                 "gold-18k", "gold-24k", "gold-mesghal", "silver-999", "usdt")
+    for key in local_ids:
+        item = prices.get(key)
+        if not item or item["unit"] != "IRT":
+            lines.append(f"• {MARKET_PRICE_LABELS[key]}: فعلاً ناموجود")
+            continue
+        lines.append(f"• {MARKET_PRICE_LABELS[key]}: {_market_fmt(item['price'])} تومان")
+        lines.append("  " + _market_change_line(item, previous.get(key)))
+    lines.extend(["", "🌍 بازار جهانی"])
+    for key in ("xau", "xag", "xpt", "xpd"):
+        item = prices.get(key)
+        if not item or item["unit"] != "USD":
+            lines.append(f"• {MARKET_PRICE_LABELS[key]}: فعلاً ناموجود")
+            continue
+        lines.append(f"• {MARKET_PRICE_LABELS[key]}: ${_market_fmt(item['price'], 2)} به‌ازای هر اونس تروا")
+        lines.append("  " + _market_change_line(item, previous.get(key)))
+    lines.extend(["", "₿ رمزارزها"])
+    for key in ("btc", "eth", "sol", "xrp", "bnb", "doge"):
+        item = prices.get(key)
+        if not item:
+            lines.append(f"• {MARKET_PRICE_LABELS[key]}: فعلاً ناموجود")
+            continue
+        lines.append(f"• {MARKET_PRICE_LABELS[key]}: ${_market_fmt(item['price'], 2)} {item['unit']}")
+        if item.get("price_irt"):
+            lines.append(f"  بازار ایران: {_market_fmt(item['price_irt'])} تومان")
+        lines.append("  " + _market_change_line(item, previous.get(key)))
+    now_local = datetime.now(MARKET_PRICES_TZ)
+    source_local = _market_parse_utc(snapshot["generated_utc"]).astimezone(MARKET_PRICES_TZ)
+    lines.extend([
+        "", f"🕒 زمان گزارش: {now_local.strftime('%Y-%m-%d %H:%M')} (تهران)",
+        f"🕒 زمان تولید داده منبع: {source_local.strftime('%Y-%m-%d %H:%M')} (تهران)",
+        "مبنای نرخ ارز ایران: دلار بازار آزاد تهران",
+        "منبع داده: NerkhAra — گردآوری چندمنبعی بازار آزاد؛ زمان هر نرخ جداگانه کنترل می‌شود.",
+        "https://nerkhara.com/en/api/",
+        "⚠️ قیمت‌ها اطلاع‌رسانی هستند و ممکن است با نرخ معامله فروشندگان تفاوت داشته باشند.",
+    ])
+    return "\n".join(lines)
+
+
+def market_price_cycle(force=False):
+    if not MARKET_PRICES_ENABLED:
+        return {"status": "disabled"}
+    if not SUPABASE_CONFIGURED:
+        raise RuntimeError("Supabase is required for hourly market price history")
+    if not BALE_BOT_TOKEN or not MARKET_PRICES_CHANNEL_ID:
+        raise RuntimeError("Market price Bale destination is not configured")
+    local_now = datetime.now(MARKET_PRICES_TZ)
+    if not force and not (local_now.hour == 0 or 7 <= local_now.hour <= 23):
+        return {"status": "outside_schedule", "tehran_hour": local_now.hour}
+    report_key = local_now.strftime("%Y-%m-%d-%H")
+    previous_rows = supabase_request("GET", MARKET_PRICES_TABLE, params={
+        "select": "report_key,prices,created_at,status", "status": "eq.published",
+        "order": "created_at.desc", "limit": "1"
+    }) or []
+    previous_row = previous_rows[0] if previous_rows else None
+    snapshot = market_fetch_snapshot()
+    content = market_build_report(snapshot, previous_row)
+    inserted = supabase_request("POST", MARKET_PRICES_TABLE,
+        params={"on_conflict": "report_key"},
+        payload={"report_key": report_key, "prices": snapshot["prices"], "content": content,
+                 "source_generated_utc": snapshot["generated_utc"], "status": "publishing",
+                 "created_at": datetime.now(timezone.utc).isoformat()},
+        prefer="resolution=ignore-duplicates,return=representation")
+    if not inserted:
+        existing = supabase_request("GET", MARKET_PRICES_TABLE, params={
+            "select": "report_key,status", "report_key": "eq." + report_key, "limit": "1"
+        }) or []
+        return {"status": "duplicate" if existing else "not_inserted", "report_key": report_key,
+                "existing_status": existing[0].get("status") if existing else None}
+    # Ambiguous delivery is never retried automatically, preventing duplicate channel posts.
+    bale_send_message(MARKET_PRICES_CHANNEL_ID, content)
+    updated = supabase_request("PATCH", MARKET_PRICES_TABLE,
+        params={"report_key": "eq." + report_key, "status": "eq.publishing"},
+        payload={"status": "published", "published_at": datetime.now(timezone.utc).isoformat()},
+        prefer="return=representation")
+    if not updated:
+        app.logger.error("Market report sent but DB status update was not confirmed: %s", report_key)
+        return {"status": "sent_status_unconfirmed", "report_key": report_key}
+    return {"status": "published", "report_key": report_key,
+            "price_count": len(snapshot["prices"]), "rejected_count": len(snapshot["rejected"]),
+            "source_generated_utc": snapshot["generated_utc"]}
+
+
+@app.route("/internal/market-prices-cycle", methods=["POST"])
+def internal_market_prices_cycle():
+    if not MARKET_PRICES_CRON_SECRET:
+        return jsonify({"error": "MARKET_PRICES_CRON_SECRET is not configured"}), 503
+    supplied = request.headers.get("X-Market-Prices-Cron-Secret", "")
+    if not secrets.compare_digest(supplied, MARKET_PRICES_CRON_SECRET):
+        return jsonify({"error": "Unauthorized"}), 401
+    if not MARKET_PRICES_LOCK.acquire(blocking=False):
+        return jsonify({"status": "busy"}), 409
+    try:
+        body = request.get_json(silent=True) or {}
+        if body.get("preview") is True:
+            if not MARKET_PRICES_ENABLED:
+                return jsonify({"status": "disabled"}), 200
+            snapshot = market_fetch_snapshot()
+            previous_rows = supabase_request("GET", MARKET_PRICES_TABLE, params={
+                "select": "report_key,prices,created_at,status", "status": "eq.published",
+                "order": "created_at.desc", "limit": "1"
+            }) or []
+            previous_row = previous_rows[0] if previous_rows else None
+            return jsonify({
+                "status": "preview_only_not_published",
+                "price_count": len(snapshot["prices"]),
+                "rejected_count": len(snapshot["rejected"]),
+                "content": market_build_report(snapshot, previous_row),
+            }), 200
+        force = body.get("force") is True
+        return jsonify(market_price_cycle(force=force)), 200
+    except Exception as error:
+        app.logger.exception("Hourly market price cycle failed")
+        return jsonify({"status": "error", "error": type(error).__name__}), 500
+    finally:
+        MARKET_PRICES_LOCK.release()
+
+
+@app.route("/market-prices/health", methods=["GET"])
+def market_prices_health():
+    return jsonify({
+        "enabled": MARKET_PRICES_ENABLED, "provider": "NerkhAra public JSON API",
+        "channel_configured": bool(MARKET_PRICES_CHANNEL_ID and BALE_BOT_TOKEN),
+        "supabase_configured": SUPABASE_CONFIGURED,
+        "cron_secret_configured": bool(MARKET_PRICES_CRON_SECRET),
+        "max_price_age_seconds": MARKET_PRICES_MAX_AGE_SECONDS,
+        "timezone": "Asia/Tehran", "publish_hours": list(range(7, 24)) + [0],
+        "scheduler": "external hourly cron required; no paid worker",
     })
 
 
